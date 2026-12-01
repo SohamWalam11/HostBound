@@ -40,9 +40,19 @@ fn main() {
     assert!(matches!(err, Error::InvalidModule(_)), "{err}");
     println!("ok: invalid module");
 
-    // 4. A deadline the worker cannot meet kills it.
+    // 4. A deadline the worker cannot meet kills it. The module has 20,000
+    // functions so compiling it takes far longer than the deadline on any
+    // machine; a tiny module can finish inside the parent's polling interval.
+    let mut slow = String::from("(module");
+    for i in 0..20_000 {
+        slow.push_str(&format!(
+            "(func (export \"f{i}\") (result i32) (i32.add (i32.const {i}) (i32.const 1)))"
+        ));
+    }
+    slow.push(')');
+    let slow = wat::parse_str(&slow).unwrap();
     let err = sandbox
-        .compile_isolated(&wasm, &exe, Duration::from_millis(1))
+        .compile_isolated(&slow, &exe, Duration::from_millis(20))
         .err()
         .expect("deadline must fire");
     assert_eq!(err.violation_kind(), Some(ViolationKind::CompileTimeout));
