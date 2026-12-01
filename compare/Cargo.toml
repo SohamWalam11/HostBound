@@ -1,0 +1,17 @@
+﻿[package]
+name = "compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Runs hostbound's hostile suite and a per-run timing through Extism and boxwren."
+
+# Not part of the hostbound package or workspace.
+# Run: cargo run --release --manifest-path compare/Cargo.toml [-- --timing]
+[workspace]
+
+[dependencies]
+anyhow = "1"
+boxwren = "=0.2.5"
+extism = "=1.41.0"
+hostbound = { path = ".." }
+tempfile = "3"

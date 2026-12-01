@@ -1,0 +1,28 @@
+[package]
+name = "wasm-hostile"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Hostile WebAssembly guests that test whether a Wasm embedding contains runaway CPU, memory and table growth, host-side allocation attacks, blocking host calls and sandbox escapes. Runtime-independent."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SohamWalam11/HostBound"
+readme = "README.md"
+keywords = ["wasm", "sandbox", "security", "testing", "wasi"]
+categories = ["wasm", "development-tools::testing"]
+
+[dependencies]
+wat = "1"
+serde_json = { version = "1", optional = true }
+
+[features]
+default = ["cli"]
+## The `wasm-hostile` command (`export`).
+cli = ["dep:serde_json"]
+
+[[bin]]
+name = "wasm-hostile"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dev-dependencies]
+wasmparser = "0.263"

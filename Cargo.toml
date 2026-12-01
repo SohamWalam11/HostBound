@@ -1,0 +1,55 @@
+[package]
+name = "hostbound"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Run untrusted WebAssembly on Wasmtime with a validated policy, one shared memory budget for guest and host allocations, and a hostile-guest audit suite."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SohamWalam11/HostBound"
+readme = "README.md"
+keywords = ["wasm", "sandbox", "wasmtime", "security", "plugin"]
+categories = ["wasm", "virtualization"]
+exclude = ["/.github", "/compare"]
+
+[workspace]
+members = [".", "wasm-hostile"]
+
+[dependencies]
+wasm-hostile = { version = "0.1", path = "wasm-hostile", default-features = false }
+serde = { version = "1", features = ["derive"], optional = true }
+thiserror = "2"
+tokio = { version = "1.51", default-features = false, features = ["rt", "time", "net"] }
+wasmtime = { version = "51", default-features = false, features = ["async", "cranelift", "runtime", "std", "wat", "parallel-compilation"] }
+wasmtime-wasi = { version = "51", default-features = false, features = ["p1", "p2"] }
+
+[features]
+default = []
+## Derive `serde::{Serialize, Deserialize}` for `Policy` so it can be loaded from TOML/JSON.
+serde = ["dep:serde"]
+## Wasmtime's on-disk compilation cache (`Policy::compile_cache`).
+cache = ["wasmtime/cache"]
+
+[dev-dependencies]
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+tempfile = "3"
+arbitrary = "1"
+wat = "1"
+wasm-smith = "0.263"
+wasmtime-wasi = { version = "51", default-features = false, features = ["p1"] }
+
+[[bench]]
+name = "overhead"
+harness = false
+
+# Own `main`, so the test binary can act as its own compile worker.
+[[test]]
+name = "isolated"
+harness = false
+
+[lints.rust]
+# One audited exception: loading a compile worker's artifact (src/isolated.rs).
+unsafe_code = "deny"
+
+# `missing_docs` and the no-panic lints (`unwrap_used`, `expect_used`,
+# `panic`) are set in src/lib.rs so they cover library code only, not tests,
+# examples or benches.

@@ -1,0 +1,130 @@
+# Threat model
+
+`hostbound` runs WebAssembly modules that you do not trust inside a host
+process that you do. This document states what that protects against, what
+does the protecting, and what it does not cover.
+
+## Trust boundaries
+
+| Component | Trusted? | Notes |
+|---|---|---|
+| Guest module bytes | **No** | Assumed written by an attacker. |
+| Guest stdin | Yes | You choose it. |
+| `Policy` | Yes | Written by you. It is validated for mistakes, not for malice. |
+| Host functions you register | Yes, and they are a risk | They run outside the sandbox with full process rights. |
+| `hostbound` | Yes | About 1.8k lines in `src/` (including unit tests and the hostile suite), `unsafe_code = "forbid"`. |
+| Wasmtime, Cranelift, `wasmtime-wasi` | Yes | The isolation itself comes from here. |
+| OS, hardware | Yes | |
+
+## Who enforces what
+
+Each limit belongs to one of 4 categories. Only the first is a compile-time
+property.
+
+1. **Compile time (Rust types).** A module reaches `Sandbox::run` only as a
+   `GuestModule`. `Sandbox::compile` is the only constructor, so every module
+   that runs has passed the size, validity and import checks. That is the only
+   property the type system provides. It does not limit memory, CPU or
+   anything else at run time.
+2. **Runtime, enforced by Wasmtime and configured by `hostbound`:**
+   - fuel, which counts guest instructions
+   - epoch interruption, for wall-clock time spent in guest code
+   - `max_wasm_stack`
+   - the `ResourceLimiter` hooks for memory and table growth and for
+     instance, table and memory counts
+   - hostcall fuel
+   - the WASI resource-table capacity, `max_random_size` and `max_io_size`
+   - linear-memory bounds checks
+   - the WASI capability model: preopens, no ambient filesystem, no sockets
+3. **Runtime, enforced by `hostbound` itself:**
+   - the shared byte budget: memory growth, table growth, and host charges
+     through `SandboxState::charge`
+   - the import allowlist, checked before instantiation
+   - the module size cap, checked before compilation
+   - the Tokio timeout that cancels a WASI host call that is waiting
+   - `read_guest_bytes` size and bounds checks
+4. **OS or container level: not provided.** Anything that must hold even if
+   Wasmtime has a bug needs process isolation: seccomp, a container, a VM,
+   cgroups for memory, and rlimits.
+
+## Threats
+
+| Threat | Mitigation | Enforced by | Covered by `hostile` |
+|---|---|---|---|
+| Infinite loop in guest code | Fuel, plus epoch deadline | Wasmtime (2) | `infinite-loop` |
+| Infinite loop in a start function (runs during instantiation) | Same, applied during instantiation too | Wasmtime (2) | `start-section-loop` |
+| Unbounded recursion | `max_wasm_stack` | Wasmtime (2) | `deep-recursion` |
+| Memory growth until host OOM | Byte budget through `ResourceLimiter` | hostbound (3) | `memory-grow-flood`, `huge-initial-memory` |
+| Table growth until host OOM | `max_table_elements` + byte budget | hostbound (3) | `table-grow-flood`, `huge-initial-table` |
+| Host functions allocating unbounded memory for the guest | `SandboxState::charge` against the same budget | hostbound (3), **only if your host functions call it** | tests `host_allocations_are_charged_to_the_budget`, `guest_memory_and_host_allocations_share_one_budget` |
+| Oversized guest-to-host copy in one call | Hostcall fuel (WASI), `read_guest_bytes` (custom functions) | Wasmtime (2), hostbound (3) | `hostcall-huge-write` |
+| Huge `random_get` | `max_random_bytes` (default 64 KiB; Wasmtime's is 64 MiB) | Wasmtime (2) | `random-get-huge` |
+| Opening handles without closing them | Resource-table cap (default 256; Wasmtime's is 1,000,000) | Wasmtime (2) | `fd-table-flood` |
+| Blocking a WASI host call (`poll_oneoff` sleep) | Async execution + Tokio timeout drops the call | hostbound (3) | `sleep-forever` |
+| Unbounded stdout/stderr | Capped in-memory pipes | `wasmtime-wasi` (2) | `stdout-flood` |
+| Calling an ungranted host function | Import allowlist before instantiation | hostbound (3) | `undeclared-host-import` |
+| Importing host memory, tables, globals | Only function imports are allowed | hostbound (3) | `memory-import` |
+| Legacy or unknown WASI functions | Only known `wasi_snapshot_preview1` names | hostbound (3) | `legacy-wasi` |
+| Filesystem escape (`..`, absolute paths) | WASI preopen model (cap-std) | `wasmtime-wasi` (2) | `path-escape`, `absolute-path` |
+| Writing through a read-only preopen | `FsPerms::ReadOnly` | `wasmtime-wasi` (2) | test `read_only_preopen_refuses_writes` |
+| Network access (modules) | WASI p1 has no socket creation; TCP, UDP and lookup also disabled | `wasmtime-wasi` (2) | `socket-accept` |
+| Network access (components) | Without `network` grants, TCP, UDP and name lookup are disabled and no address is allowed. With grants, every connect, send, receive and accept is checked against them, and listening needs a grant | hostbound (3) + `wasmtime-wasi` (2) | tests `sockets_are_refused_without_a_network_grant`, `network_grants_are_enforced_per_address` |
+| Compile-time DoS (slow module under the size cap) | `compile_isolated`: worker process killed at a deadline | hostbound (3) | test `isolated` (compile timeout) |
+| Reading host environment or arguments | Nothing is inherited | hostbound (3) | test `host_environment_is_not_inherited` |
+| Compile-time DoS (huge module) | `max_module_bytes` before compiling | hostbound (3) | `oversized-module` |
+| Malformed binary | Wasmtime validation | Wasmtime (2) | `malformed-module` |
+| Guest trap crashing the host | Traps are values, not panics | Wasmtime (2) | `unreachable`, `out-of-bounds-load` |
+
+## Not covered
+
+- **A custom host function that blocks its thread** (synchronous I/O, a lock,
+  `thread::sleep`) cannot be interrupted. The timeout fires only after it
+  returns. Keep host functions short and non-blocking.
+- **A host function that allocates without calling `charge`** is invisible
+  to the budget. `hostbound` cannot see allocations it is not told about.
+- **Host memory Wasmtime uses for its own bookkeeping** is not counted
+  exactly:
+  - per-store and per-instance metadata
+  - compiled code
+  - virtual address reservations for linear memory (4 GiB+ per memory on
+    64-bit, reserved but not committed)
+
+  Table growth is charged at one pointer per element, which approximates
+  Wasmtime's own accounting.
+- **Compilation time.** Module size is capped, but size bounds compile time
+  only loosely: wasmtime#15466 reports a 280 KB module that took seconds
+  and gigabytes to compile. Cranelift compilation cannot be cancelled, and
+  Wasmtime's maintainers state that compile-time sandboxing is outside
+  Wasmtime's security model. For modules from untrusted sources, use
+  `Sandbox::compile_isolated`: the worker process is killed at the deadline.
+  Its memory is not limited by hostbound, so put an OS limit on the worker
+  (cgroup, ulimit, Job Object). `compile` and `compile_component` still
+  compile in-process.
+- **Bulk operations are uninterruptible (wasmtime#14047).** A
+  `memory.fill`, `memory.copy` or `memory.init` checks fuel and epochs only
+  once, after it completes (wasmtime#14213). Fuel is charged for it at one
+  unit per byte by default, so fuel still bounds total bulk work, but a
+  single operation runs to the end. The timeout can therefore overshoot by one operation, and the size
+  of that operation is bounded by `memory_budget_bytes`. Measured with the
+  default 64 MiB budget: one 56 MiB `memory.fill` took about 11 ms, and a
+  300 ms timeout fired at 301.6 ms (`tests/bulk_ops.rs`). Lower the budget
+  to tighten this.
+- **Fuel on traps (wasmtime#13802).** Fuel spent just before a trap is not
+  charged, so `RunReport::fuel_consumed` is a lower bound for trapped runs.
+  A guest can only use this to under-report its own cost, not to run
+  longer: the timeout still applies.
+- **Bugs in Wasmtime, Cranelift or `wasmtime-wasi`**, including the class of
+  CVEs this crate's defaults respond to. Keep Wasmtime patched. `hostbound`
+  pins a major version and follows its security releases.
+- **Side channels** (Spectre-class, timing). Wasmtime has mitigations;
+  `hostbound` adds none.
+- **Process aborts.** If the host aborts on allocation failure, the audit
+  cannot catch it in-process. Run the audit as its own test binary.
+- **Components: what is not covered.** Component-model-async (the
+  concurrent resource table) is not enabled. Components get no custom host
+  functions. A component is allowed at least 32 core instances, tables and
+  memories, because ordinary components are made of several. The byte budget
+  still bounds what they allocate.
+- **Determinism.** Off by default: clocks and randomness come from the host.
+  With `deterministic_seed` they are virtual and seeded. Random bytes are then
+  predictable, so do not use it for guests that need secrets.

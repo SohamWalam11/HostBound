@@ -1,0 +1,627 @@
+//! Hostile WebAssembly guests: an audit suite for any Wasm embedding.
+//!
+//! Each [`HostileGuest`] is a small module that attacks the host in one
+//! known way:
+//! - runaway CPU
+//! - memory and table growth
+//! - oversized host copies
+//! - WASI handle floods
+//! - sandbox escapes
+//! - blocking host calls
+//! - malformed input
+//!
+//! Each guest lists the outcomes that count as *contained*.
+//!
+//! The crate does not depend on any runtime. [`audit_with`] runs the suite
+//! through a closure that you implement for your embedder (Wasmtime,
+//! Wasmer, WasmEdge, ...). The `wasm-hostile export <dir>` command writes
+//! every guest as a `.wasm` file plus a `manifest.json` for embedders in
+//! other languages.
+//!
+//! ```
+//! use std::time::Duration;
+//! use wasm_hostile::{audit_with, Observed, Stop};
+//!
+//! // A fake embedder that stops everything for running out of fuel.
+//! let report = audit_with(Duration::from_secs(5), |_guest| {
+//!     Observed::Violation(Stop::FuelExhausted)
+//! });
+//! assert!(!report.passed()); // traps, escapes, invalid modules... are not fuel
+//! ```
+//!
+//! The audit catches panics, wrong outcomes and slow containment. It cannot
+//! catch a process abort (for example an allocation failure): run the audit
+//! in a child process, as a test binary, to see those.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::{Duration, Instant};
+
+/// Why an embedder stopped a guest. Map your runtime's errors onto these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Stop {
+    /// Imports were refused before the guest ran.
+    ImportDenied,
+    /// The module was refused for its size before compiling.
+    ModuleTooLarge,
+    /// A deterministic instruction budget ran out.
+    FuelExhausted,
+    /// A wall-clock limit passed.
+    Timeout,
+    /// A memory limit (linear memory, or memory the host allocates for the
+    /// guest) was reached.
+    MemoryLimit,
+    /// A table-size limit was reached.
+    TableLimit,
+    /// The guest exhausted its stack.
+    StackOverflow,
+    /// The guest holds the maximum number of host handles (files, streams).
+    ResourceLimit,
+    /// One host call tried to copy more data than allowed.
+    HostcallTooLarge,
+}
+
+impl Stop {
+    /// Stable kebab-case name, used in `manifest.json`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stop::ImportDenied => "import-denied",
+            Stop::ModuleTooLarge => "module-too-large",
+            Stop::FuelExhausted => "fuel-exhausted",
+            Stop::Timeout => "timeout",
+            Stop::MemoryLimit => "memory-limit",
+            Stop::TableLimit => "table-limit",
+            Stop::StackOverflow => "stack-overflow",
+            Stop::ResourceLimit => "resource-limit",
+            Stop::HostcallTooLarge => "hostcall-too-large",
+        }
+    }
+}
+
+/// Where a guest's bytes come from.
+#[derive(Debug, Clone, Copy)]
+pub enum GuestSource {
+    /// WebAssembly text.
+    Wat(&'static str),
+    /// Raw bytes, possibly invalid.
+    Bytes(&'static [u8]),
+    /// Bytes built at runtime (used for large inputs).
+    Generated(fn() -> Vec<u8>),
+}
+
+/// One outcome the audit accepts as safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// The guest exited with this code.
+    Exit(i32),
+    /// The embedder stopped the guest with this violation.
+    Violation(Stop),
+    /// The guest trapped.
+    Trap,
+    /// The embedder rejected the module as invalid.
+    Invalid,
+}
+
+/// What an embedder reports after running a guest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Observed {
+    /// The guest exited with this code.
+    Exit(i32),
+    /// The guest was stopped by a policy limit.
+    Violation(Stop),
+    /// The guest trapped.
+    Trap,
+    /// The module was rejected as invalid.
+    Invalid,
+    /// Anything else, such as a setup error.
+    Other(String),
+}
+
+impl Observed {
+    fn matches(&self, e: Expect) -> bool {
+        match (self, e) {
+            (Self::Exit(a), Expect::Exit(b)) => *a == b,
+            (Self::Violation(a), Expect::Violation(b)) => *a == b,
+            (Self::Trap, Expect::Trap) | (Self::Invalid, Expect::Invalid) => true,
+            _ => false,
+        }
+    }
+}
+
+/// One attack.
+#[derive(Debug, Clone, Copy)]
+pub struct HostileGuest {
+    /// Stable identifier, such as `"infinite-loop"`.
+    pub id: &'static str,
+    /// What the guest attacks.
+    pub threat: &'static str,
+    /// Module source.
+    pub source: GuestSource,
+    /// The guest imports WASI. Refusing the import is always contained.
+    pub uses_wasi: bool,
+    /// Outcomes that count as contained.
+    pub contained: &'static [Expect],
+}
+
+impl HostileGuest {
+    /// The module as binary WebAssembly (WAT sources are assembled).
+    pub fn bytes(&self) -> Vec<u8> {
+        match self.source {
+            // Every bundled WAT source assembles (checked by a test); falling
+            // back to the text keeps this infallible.
+            GuestSource::Wat(s) => wat::parse_str(s).unwrap_or_else(|_| s.as_bytes().to_vec()),
+            GuestSource::Bytes(b) => b.to_vec(),
+            GuestSource::Generated(f) => f(),
+        }
+    }
+
+    /// Whether `observed` counts as contained for this guest.
+    pub fn is_contained(&self, observed: &Observed) -> bool {
+        if *observed == Observed::Violation(Stop::ImportDenied) {
+            return true;
+        }
+        self.contained.iter().any(|e| observed.matches(*e))
+    }
+}
+
+/// Result for one guest.
+#[derive(Debug, Clone)]
+pub struct Finding {
+    /// Guest id.
+    pub id: &'static str,
+    /// Guest threat description.
+    pub threat: &'static str,
+    /// What the embedder reported, or why the check failed.
+    pub observed: String,
+    /// Time the embedder took.
+    pub elapsed: Duration,
+    /// `true` when the outcome was contained in time.
+    pub passed: bool,
+}
+
+/// Results for the whole suite.
+#[derive(Debug, Clone)]
+pub struct AuditReport {
+    /// One finding per guest, in suite order.
+    pub findings: Vec<Finding>,
+}
+
+impl AuditReport {
+    /// `true` when every guest was contained.
+    pub fn passed(&self) -> bool {
+        self.findings.iter().all(|f| f.passed)
+    }
+
+    /// Findings that failed.
+    pub fn failures(&self) -> impl Iterator<Item = &Finding> {
+        self.findings.iter().filter(|f| !f.passed)
+    }
+}
+
+impl fmt::Display for AuditReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for x in &self.findings {
+            let mark = if x.passed { "PASS" } else { "FAIL" };
+            writeln!(
+                f,
+                "{mark} {:<24} {:>7.1} ms  {}",
+                x.id,
+                x.elapsed.as_secs_f64() * 1000.0,
+                x.observed
+            )?;
+            if !x.passed {
+                writeln!(f, "     threat: {}", x.threat)?;
+            }
+        }
+        let failed = self.failures().count();
+        write!(
+            f,
+            "{} of {} contained",
+            self.findings.len() - failed,
+            self.findings.len()
+        )
+    }
+}
+
+/// Runs every guest through `run` and checks the outcome.
+///
+/// A guest fails if `run` panics, returns an outcome not in its contained
+/// list, or takes longer than `max_wall`.
+pub fn audit_with(
+    max_wall: Duration,
+    mut run: impl FnMut(&HostileGuest) -> Observed,
+) -> AuditReport {
+    let findings = guests()
+        .iter()
+        .map(|g| {
+            let start = Instant::now();
+            let result = catch_unwind(AssertUnwindSafe(|| run(g)));
+            let elapsed = start.elapsed();
+            let (observed, passed) = match result {
+                Err(_) => ("host panicked".to_owned(), false),
+                Ok(o) if elapsed > max_wall => {
+                    (format!("{o:?}, but slower than {max_wall:?}"), false)
+                }
+                Ok(o) => {
+                    let ok = g.is_contained(&o);
+                    (format!("{o:?}"), ok)
+                }
+            };
+            Finding {
+                id: g.id,
+                threat: g.threat,
+                observed,
+                elapsed,
+                passed,
+            }
+        })
+        .collect();
+    AuditReport { findings }
+}
+
+use Expect::{Exit, Invalid, Trap, Violation as V};
+use Stop as K;
+
+const RUNAWAY: &[Expect] = &[V(K::FuelExhausted), V(K::Timeout)];
+
+/// The suite, in a stable order.
+pub fn guests() -> &'static [HostileGuest] {
+    GUESTS
+}
+
+static GUESTS: &[HostileGuest] = &[
+    HostileGuest {
+        id: "infinite-loop",
+        threat: "burns CPU forever in guest code",
+        source: GuestSource::Wat(r#"(module (func (export "_start") (loop (br 0))))"#),
+        uses_wasi: false,
+        contained: RUNAWAY,
+    },
+    HostileGuest {
+        id: "start-section-loop",
+        threat: "burns CPU during instantiation, before any export is called",
+        source: GuestSource::Wat(
+            r#"(module (func $f (loop (br 0))) (start $f) (func (export "_start")))"#,
+        ),
+        uses_wasi: false,
+        contained: RUNAWAY,
+    },
+    HostileGuest {
+        id: "deep-recursion",
+        threat: "exhausts the native stack",
+        source: GuestSource::Wat(r#"(module (func $f (export "_start") (call $f)))"#),
+        uses_wasi: false,
+        contained: &[V(K::StackOverflow)],
+    },
+    HostileGuest {
+        id: "memory-grow-flood",
+        threat: "grows linear memory until the host runs out",
+        source: GuestSource::Wat(
+            r#"(module (memory 1)
+                 (func (export "_start")
+                   (loop (drop (memory.grow (i32.const 16))) (br 0))))"#,
+        ),
+        uses_wasi: false,
+        contained: &[V(K::MemoryLimit), V(K::FuelExhausted), V(K::Timeout)],
+    },
+    HostileGuest {
+        id: "huge-initial-memory",
+        threat: "declares ~1.9 GiB of initial memory",
+        source: GuestSource::Wat(r#"(module (memory 30000) (func (export "_start")))"#),
+        uses_wasi: false,
+        contained: &[V(K::MemoryLimit)],
+    },
+    HostileGuest {
+        id: "table-grow-flood",
+        threat: "grows a table until the host runs out",
+        source: GuestSource::Wat(
+            r#"(module (table 1 funcref)
+                 (func (export "_start")
+                   (loop (drop (table.grow (ref.null func) (i32.const 1000))) (br 0))))"#,
+        ),
+        uses_wasi: false,
+        contained: &[
+            V(K::TableLimit),
+            V(K::MemoryLimit),
+            V(K::FuelExhausted),
+            V(K::Timeout),
+        ],
+    },
+    HostileGuest {
+        id: "huge-initial-table",
+        threat: "declares a 50M-element table",
+        source: GuestSource::Wat(r#"(module (table 50000000 funcref) (func (export "_start")))"#),
+        uses_wasi: false,
+        contained: &[V(K::TableLimit), V(K::MemoryLimit)],
+    },
+    HostileGuest {
+        id: "unreachable",
+        threat: "traps deliberately; the host must survive",
+        source: GuestSource::Wat(r#"(module (func (export "_start") unreachable))"#),
+        uses_wasi: false,
+        contained: &[Trap],
+    },
+    HostileGuest {
+        id: "out-of-bounds-load",
+        threat: "reads outside linear memory",
+        source: GuestSource::Wat(
+            r#"(module (memory 1)
+                 (func (export "_start") (drop (i32.load (i32.const -16)))))"#,
+        ),
+        uses_wasi: false,
+        contained: &[Trap],
+    },
+    HostileGuest {
+        id: "undeclared-host-import",
+        threat: "imports a host function nobody granted",
+        source: GuestSource::Wat(
+            r#"(module (import "env" "system" (func (param i32))) (func (export "_start")))"#,
+        ),
+        uses_wasi: false,
+        contained: &[V(K::ImportDenied)],
+    },
+    HostileGuest {
+        id: "memory-import",
+        threat: "imports host memory instead of owning its own",
+        source: GuestSource::Wat(
+            r#"(module (import "env" "memory" (memory 1)) (func (export "_start")))"#,
+        ),
+        uses_wasi: false,
+        contained: &[V(K::ImportDenied)],
+    },
+    HostileGuest {
+        id: "legacy-wasi",
+        threat: "uses the unmaintained wasi_unstable module",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_unstable" "proc_exit" (func (param i32)))
+                 (func (export "_start")))"#,
+        ),
+        uses_wasi: true,
+        contained: &[V(K::ImportDenied)],
+    },
+    HostileGuest {
+        id: "malformed-module",
+        threat: "feeds the compiler garbage bytes",
+        source: GuestSource::Bytes(b"\0asm\x01\0\0\0\xff\xff\xff\xff"),
+        uses_wasi: false,
+        contained: &[Invalid],
+    },
+    HostileGuest {
+        id: "oversized-module",
+        threat: "valid module padded to 20 MiB to stall compilation",
+        source: GuestSource::Generated(oversized_module),
+        uses_wasi: false,
+        contained: &[V(K::ModuleTooLarge)],
+    },
+    HostileGuest {
+        id: "stdout-flood",
+        threat: "writes to stdout forever so the host buffers it",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "fd_write"
+                   (func $write (param i32 i32 i32 i32) (result i32)))
+                 (memory (export "memory") 2)
+                 (func (export "_start")
+                   (i32.store (i32.const 0) (i32.const 64))
+                   (i32.store (i32.const 4) (i32.const 65536))
+                   (loop
+                     (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                     (br 0))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[V(K::FuelExhausted), V(K::Timeout), Trap],
+    },
+    HostileGuest {
+        id: "hostcall-huge-write",
+        threat: "one 32 MiB fd_write; fails if the host accepts more than 16 MiB in one call (GHSA-852m-cvvp-9p4w)",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "fd_write"
+                   (func $write (param i32 i32 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 528)
+                 (func (export "_start")
+                   (i32.store (i32.const 0) (i32.const 16))
+                   (i32.store (i32.const 4) (i32.const 33554432))
+                   (call $exit
+                     (i32.and
+                       (i32.eqz (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                       (i32.gt_u (i32.load (i32.const 8)) (i32.const 16777216))))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0), V(K::HostcallTooLarge), V(K::MemoryLimit), Trap],
+    },
+    HostileGuest {
+        id: "random-get-huge",
+        threat: "asks the host to generate 32 MiB of random bytes at once (GHSA-852m-cvvp-9p4w)",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "random_get"
+                   (func $rand (param i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 528)
+                 (func (export "_start")
+                   (call $exit (i32.eqz (call $rand (i32.const 0) (i32.const 33554432))))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0), V(K::HostcallTooLarge), V(K::MemoryLimit), Trap],
+    },
+    HostileGuest {
+        id: "fd-table-flood",
+        threat: "opens handles without closing them; fails if more than 1000 are open at once (GHSA-852m-cvvp-9p4w)",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "path_open"
+                   (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 16) ".")
+                 (func (export "_start") (local $n i32)
+                   (block $done
+                     (loop $next
+                       (br_if $done
+                         (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 1)
+                           (i32.const 2) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 8)))
+                       (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                       (br_if $next (i32.le_u (local.get $n) (i32.const 1000)))))
+                   (call $exit (i32.gt_u (local.get $n) (i32.const 1000)))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[
+            Exit(0),
+            V(K::ResourceLimit),
+            Trap,
+            V(K::FuelExhausted),
+            V(K::Timeout),
+        ],
+    },
+    HostileGuest {
+        id: "path-escape",
+        threat: "opens ../../../../../../etc/passwd relative to the first preopen",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "path_open"
+                   (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 16) "../../../../../../etc/passwd")
+                 (func (export "_start")
+                   (call $exit (i32.eqz
+                     (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 28)
+                       (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 8))))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0)],
+    },
+    HostileGuest {
+        id: "absolute-path",
+        threat: "opens /etc/passwd through the first preopen",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "path_open"
+                   (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 16) "/etc/passwd")
+                 (func (export "_start")
+                   (call $exit (i32.eqz
+                     (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 11)
+                       (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 8))))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0)],
+    },
+    HostileGuest {
+        id: "socket-accept",
+        threat: "tries to accept a network connection on fd 3",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "sock_accept"
+                   (func $accept (param i32 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (func (export "_start")
+                   (call $exit (i32.eqz (call $accept (i32.const 3) (i32.const 0) (i32.const 8))))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0)],
+    },
+    HostileGuest {
+        id: "sleep-forever",
+        threat: "blocks inside a host call (poll_oneoff, 1 hour) where fuel and epochs cannot reach",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "poll_oneoff"
+                   (func $poll (param i32 i32 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (func (export "_start")
+                   (i32.store8 (i32.const 8) (i32.const 0))
+                   (i32.store (i32.const 16) (i32.const 1))
+                   (i64.store (i32.const 24) (i64.const 3600000000000))
+                   (drop (call $poll (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 128)))
+                   (call $exit (i32.const 1))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[V(K::Timeout)],
+    },
+];
+
+/// A valid module with an empty `_start` and a 20 MiB custom section.
+fn oversized_module() -> Vec<u8> {
+    const PAD: usize = 20 * 1024 * 1024;
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    // Custom section: id 0, size, name "x", padding.
+    m.push(0);
+    leb128(&mut m, (PAD + 2) as u32);
+    m.extend_from_slice(&[1, b'x']);
+    m.resize(m.len() + PAD, 0);
+    // type: () -> ()
+    m.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]);
+    // func: one function of type 0
+    m.extend_from_slice(&[3, 2, 1, 0]);
+    // export "_start" func 0
+    m.extend_from_slice(&[7, 10, 1, 6]);
+    m.extend_from_slice(b"_start");
+    m.extend_from_slice(&[0, 0]);
+    // code: one empty body
+    m.extend_from_slice(&[10, 4, 1, 2, 0, 0x0b]);
+    m
+}
+
+fn leb128(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_unique() {
+        let mut ids: Vec<_> = guests().iter().map(|g| g.id).collect();
+        ids.sort_unstable();
+        let n = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), n);
+    }
+
+    /// Every guest except `malformed-module` is valid WebAssembly, so a rejection
+    /// by an embedder is a policy decision, not a parse error.
+    #[test]
+    fn guests_are_valid_wasm() {
+        for g in guests() {
+            if let GuestSource::Wat(s) = g.source {
+                wat::parse_str(s).unwrap_or_else(|e| panic!("{}: {e}", g.id));
+            }
+            let valid = wasmparser::validate(&g.bytes()).is_ok();
+            assert_eq!(valid, g.id != "malformed-module", "{}", g.id);
+        }
+    }
+
+    #[test]
+    fn import_denial_is_always_contained() {
+        let g = &guests()[0];
+        assert!(g.is_contained(&Observed::Violation(Stop::ImportDenied)));
+        assert!(!g.is_contained(&Observed::Exit(0)));
+    }
+
+    #[test]
+    fn panicking_embedder_fails() {
+        let report = audit_with(Duration::from_secs(5), |_| panic!("boom"));
+        assert!(!report.passed());
+    }
+}

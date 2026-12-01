@@ -1,0 +1,75 @@
+# wasm-hostile
+
+22 hostile WebAssembly guests that check whether a Wasm embedding contains them. Each guest
+attacks the host in one known way and lists the outcomes that count as *contained*. The crate
+does not depend on any runtime: you plug in your embedder.
+
+| Attack | Guests |
+|---|---|
+| CPU | infinite loop, loop in a start function |
+| Stack | unbounded recursion |
+| Memory and tables | grow floods, huge initial sizes |
+| Host-side allocation ([GHSA-852m-cvvp-9p4w]) | 32 MiB host copy, 32 MiB `random_get`, handle flood |
+| Blocking | `poll_oneoff` sleep for an hour inside a host call |
+| Capabilities | undeclared imports, imported memory, `wasi_unstable`, `..` and absolute path escapes, `sock_accept` |
+| Input | malformed binary, 20 MiB module |
+| Traps | `unreachable`, out-of-bounds load |
+
+## From Rust
+
+```rust
+use std::time::Duration;
+use wasm_hostile::{audit_with, Observed, Stop};
+
+let report = audit_with(Duration::from_secs(5), |guest| {
+    match my_embedder::run(&guest.bytes()) {          // your runtime here
+        Ok(code) => Observed::Exit(code),
+        Err(MyError::OutOfFuel) => Observed::Violation(Stop::FuelExhausted),
+        Err(MyError::Timeout) => Observed::Violation(Stop::Timeout),
+        Err(MyError::Trap) => Observed::Trap,
+        Err(e) => Observed::Other(e.to_string()),
+    }
+});
+println!("{report}");
+assert!(report.passed());
+```
+
+A guest fails if your closure panics, returns an outcome not in its list, or takes longer than
+the time you allow. Refusing a guest's imports always counts as contained. A process abort
+cannot be caught in-process, so run the audit as its own test binary.
+
+## From any language
+
+```text
+cargo install wasm-hostile
+wasm-hostile export ./hostile
+```
+
+This writes `<id>.wasm` for every guest and a `manifest.json` describing each one:
+
+```json
+{ "id": "random-get-huge", "file": "random-get-huge.wasm", "uses_wasi": true, "entry": "_start",
+  "threat": "asks the host to generate 32 MiB of random bytes at once (GHSA-852m-cvvp-9p4w)",
+  "contained": [{ "exit": 0 }, { "stop": "hostcall-too-large" }, { "stop": "memory-limit" }, "trap"] }
+```
+
+Run each guest's `entry` export with empty stdin, and compare your embedder's outcome with
+`contained`.
+
+## Results so far
+
+Measured with [hostbound]'s comparison harness (Wasmtime 51, Windows 11):
+
+| Embedder | Contained |
+|---|---|
+| Hand-written Wasmtime embedding (fuel, epochs, `StoreLimits`, default WASI limits) | 16 / 22 |
+| Extism 1.41.0 | 16 / 22 |
+| boxwren 0.2.5 | 16 / 22 |
+| hostbound 0.1.0 | 22 / 22 |
+
+## License
+
+MIT OR Apache-2.0.
+
+[GHSA-852m-cvvp-9p4w]: https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-852m-cvvp-9p4w
+[hostbound]: https://crates.io/crates/hostbound

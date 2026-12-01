@@ -1,0 +1,300 @@
+# hostbound
+
+Run untrusted WebAssembly on [Wasmtime] while keeping the guest's cost to
+the **host** bounded: CPU, wall-clock time, memory, handles, and the data it
+can make the host copy or allocate.
+
+```rust
+use hostbound::{Outcome, Policy, Sandbox};
+
+let mut policy = Policy::default();      // strict: no WASI, small limits
+policy.enable_wasi();                     // stdio only: no files, env or network
+
+let sandbox: Sandbox = Sandbox::new(policy)?;
+let plugin = sandbox.compile(&std::fs::read("rule.wasm")?)?;   // size + import checks
+let report = sandbox.run(&plugin, "_start", b"{\"input\":1}", ())?;
+
+match report.outcome {
+    Outcome::Exited(0) => println!("{}", String::from_utf8_lossy(&report.stdout)),
+    Outcome::Violation(v) => eprintln!("stopped: {v}"),   // e.g. "fuel exhausted"
+    other => eprintln!("plugin failed: {other:?}"),
+}
+```
+
+## Why this exists
+
+Wasmtime isolates guest memory well. The gap is the host side: a guest can
+make the host allocate memory, generate data, open handles or block a
+thread through WASI and host functions. In 2026 Wasmtime published several
+advisories for this class:
+
+- [GHSA-852m-cvvp-9p4w] (CVE-2026-27204), guest-controlled resource
+  exhaustion in WASI
+- CVE-2026-115389, a hostcall-fuel bypass
+- CVE-2026-119134, component handle tables not charged to `ResourceLimiter`
+
+The fixes added limits, but kept Wasmtime's defaults permissive so existing
+embedders would not break. Defaults in Wasmtime 51:
+
+| Limit | Wasmtime 51 default | hostbound default |
+|---|---|---|
+| WASI resource-table entries | 1,000,000 | 256 |
+| Hostcall fuel (bytes copied per host call) | 128 MiB | 1 MiB |
+| `random_get` size | 64 MiB | 64 KiB |
+| Module size | unlimited | 16 MiB |
+| Table elements | unlimited | 10,000 |
+
+The advisory also tells embedders to check whether the guest can force the
+host to allocate on its behalf, and to make sure that allocation is limited
+or tracked. `hostbound` gives that check a test suite and a mechanism.
+
+### Measured: a typical embedder vs hostbound
+
+`hostile` is a suite of 22 attack guests. We ran it against two embedders:
+- a typical hand-written Wasmtime embedding: fuel, a 1 s epoch deadline, a
+  64 MiB `StoreLimits` memory cap and Wasmtime's default WASI limits, which
+  is roughly what existing sandbox wrapper crates configure
+- `hostbound` with WASI and one preopened directory
+
+`cargo run --release --example audit_baseline`, Windows 11, Intel Core 5
+120U:
+
+| Guest | Typical embedder | hostbound |
+|---|---|---|
+| `huge-initial-table` (50M elements) | **runs** (exit 0) | `TableLimit` |
+| `oversized-module` (20 MiB) | **compiled and ran** | `ModuleTooLarge` before compiling |
+| `hostcall-huge-write` (one 32 MiB `fd_write`) | **host accepted it** | refused (`ENOMEM`), 0 bytes copied |
+| `random-get-huge` (32 MiB) | **host generated it** | trap |
+| `fd-table-flood` | **over 1,000 handles held open** | `ResourceLimit` at 256 |
+| `sleep-forever` (`poll_oneoff`, 1 h) | **thread stuck** (still blocked at 3 s) | `Timeout` at about 1.0 s |
+| The other 16 guests | contained | contained |
+| **Total** | **16 / 22** | **22 / 22** |
+
+### Measured: Extism and boxwren
+
+Same suite, same machine. Each tool was set as close to hostbound's WASI
+profile as its API allows:
+- 500M fuel
+- 1 s timeout
+- 64 MiB memory
+- one writable preopen
+
+Harness: [`compare/`](compare/), run with
+`cargo run --release --manifest-path compare/Cargo.toml`. Results were
+identical across three runs on an idle machine. Under heavy CPU load the
+harness's 3 s watchdog can add spurious failures for the slower embedders.
+
+| Guest | Extism 1.41.0 | boxwren 0.2.5 | hostbound 0.1.0 |
+|---|---|---|---|
+| `huge-initial-table` | runs | runs | `TableLimit` |
+| `oversized-module` (20 MiB) | compiled | compiled (its cap is 32 MiB) | `ModuleTooLarge` (cap 16 MiB) |
+| `hostcall-huge-write` | host accepted 32 MiB | host accepted 32 MiB | refused |
+| `random-get-huge` | host generated 32 MiB | host generated 32 MiB | trap |
+| `fd-table-flood` | > 1,000 handles held | > 1,000 handles held | `ResourceLimit` at 256 |
+| `sleep-forever` | stuck at 3 s | stuck at 3 s | `Timeout` at about 1.0 s |
+| **Contained** | **16 / 22** | **16 / 22** | **22 / 22** |
+
+All three contain the other 16 guests. The 6 differences come from
+Wasmtime's host-side WASI limits being left at their defaults, and from
+WASI being linked synchronously.
+
+Per-run cost on an empty WASI command, measured with
+`cargo run --release --manifest-path compare/Cargo.toml -- --timing`. Each
+figure is the mean of 300 calls, and the range is over 3 runs:
+
+| | Extism 1.41.0 | boxwren 0.2.5 | hostbound 0.1.0 |
+|---|---|---|---|
+| Run a module already compiled | 257–267 µs (`CompiledPlugin`) | 235–259 µs (internal module cache) | **50–63 µs** |
+| Compile and run new bytes every call | 1.5–2.0 ms | n/a (cached after the first call) | 0.93–0.99 ms |
+
+boxwren has no separate compile step. Its `execute` takes bytes and caches
+the compiled module, so its row 1 figure is its normal repeated-call cost.
+
+### Measured: runtime command-line tools
+
+Each CLI was run with its documented limit flags, as close to the profile above as each
+allows. The flags are printed by `cargo run --release --manifest-path compare/Cargo.toml --
+--cli`. Results were identical across two runs.
+
+| Runtime CLI | Contained | What got through |
+|---|---|---|
+| Wasmtime 51 (`-W fuel`, `timeout`, `max-memory-size`) | 17 / 22 | huge table, 20 MiB module, 32 MiB host copy, 32 MiB `random_get`, handle flood |
+| Wasmtime 51 (also every `-S`/`-W` host limit) | **21 / 22** | 20 MiB module (no size flag) |
+| WasmEdge 0.18.1 (`--time-limit`, `--gas-limit`, `--memory-page-limit`) | 15 / 22 | loop in a start function, `poll_oneoff` sleep, huge table, 20 MiB module, 32 MiB host copy, 32 MiB `random_get`, handle flood |
+| Wasmer 7.5.0 (the CLI has no fuel, time or memory flags) | 10 / 22 | all CPU, memory and time guests, plus the host-side ones |
+
+Wasmer 7.5 on Windows uses a V8 backend. It refused to compile the 50M-element table, which
+keeps the host safe but is reported as a compile error. It also refused `legacy-wasi`
+because that module has no memory export.
+
+What this shows:
+- **Wasmtime can be configured almost this tight.** With every host-side flag set, its
+  CLI contains 21 of 22, and its async timeout also stops the blocked sleep.
+- **What hostbound adds is defaults, not new mechanisms:**
+  - those limits are on for any embedding that uses the library
+  - one byte budget that also covers host allocations
+  - a module-size cap
+  - pre-instantiation import checks
+  - the embedding API
+
+## What it adds on top of Wasmtime
+
+1. **A validated `Policy` with strict defaults.** It sets every relevant
+   limit: fuel, timeout, stack, module size, memory, tables, instances,
+   hostcall bytes, WASI handles, random size and I/O size. `validate()`
+   reports every bad field at once.
+2. **One shared byte budget.** Guest memory growth, table growth and the
+   bytes your host functions keep for the guest (`SandboxState::charge`)
+   draw from one quota. Wasmtime's `ResourceLimiter` cannot see host
+   allocations, and `StoreLimits` caps each memory separately.
+3. **A timeout that also stops blocked WASI calls.** Fuel and epochs only
+   interrupt guest code. `hostbound` runs WASI asynchronously and drops a
+   waiting host call when the deadline passes.
+4. **Import checks before instantiation.** Every import must be granted by
+   the policy *and* provided. All denials are reported with reasons, and no
+   guest code (not even a start function) runs for a rejected module.
+5. **`hostile`, an audit suite for any embedder.** `hostile::audit_with`
+   takes a closure, so you can test your own Wasmtime, Wasmer or other
+   embedding against the same 22 attacks.
+
+```rust
+// Audit your own embedder:
+let report = hostbound::hostile::audit_with(Duration::from_secs(5), |guest| {
+    my_embedder_run(&guest.bytes())          // -> hostile::Observed
+});
+assert!(report.passed(), "{report}");
+```
+
+## Host functions
+
+Host functions run outside the sandbox. Grant them explicitly, read guest
+memory through `read_guest_bytes`, which is size-capped, and charge
+anything you keep:
+
+```rust
+policy.allow_host_import("host", "log");
+let mut sandbox = Sandbox::<Vec<String>>::new(policy)?;
+sandbox.host_fn("host", "log", |mut caller: Caller<'_, SandboxState<Vec<String>>>, ptr: u32, len: u32| {
+    let bytes = read_guest_bytes(&mut caller, ptr, len)?;   // <= max_hostcall_bytes
+    caller.data_mut().charge(bytes.len() as u64)?;         // counts against the budget
+    caller.data_mut().data_mut().push(String::from_utf8_lossy(&bytes).into());
+    Ok(())
+})?;
+```
+
+See [`examples/plugin_host.rs`](examples/plugin_host.rs) for a complete
+plugin host that sends a request on stdin and reads the response from
+stdout.
+
+## WASI 0.2 components
+
+`wasi:cli/command` components run under the same policy as core modules:
+fuel, timeout, byte budget, hostcall bytes, handle limits and deterministic
+mode. Network access is off unless the policy grants destinations. Components
+may import `wasi:sockets`, because toolchains such as componentize-py always do.
+Without a grant, every socket operation fails at run time.
+
+```rust
+let mut policy = Policy::default();
+let wasi = policy.enable_wasi();
+wasi.network = vec!["10.0.0.0/8:443".into()];   // address or CIDR, optional port
+let sandbox: Sandbox = Sandbox::new(policy)?;
+let app = sandbox.compile_component(&std::fs::read("app.wasm")?)?;
+let report = sandbox.run_component(&app, b"", ())?;
+```
+
+Grants name remote destinations: connecting, sending, receiving and accepting
+must match one. A guest may bind an ephemeral port, which is what `connect`
+does implicitly. Listening or binding a fixed port needs that local address
+granted. Custom host functions are not available to components yet.
+
+## Reproducible runs
+
+`Policy::deterministic_seed = Some(seed)` replaces WASI's clocks and random
+numbers with virtual, seeded ones:
+- the wall clock starts at 2000-01-01
+- both clocks advance 1 µs per read
+- random bytes come from the seed
+
+With fuel, the same guest, input and seed give byte-identical output on every
+run and every machine. Don't use it for guests that need real secrets.
+
+## Compiling untrusted modules
+
+Cranelift compilation cannot be interrupted, so a hostile module can hold the
+host while it compiles. `Sandbox::compile_isolated` compiles in a worker
+process (your own program) and kills it at a deadline:
+
+```rust
+fn main() {
+    hostbound::compile_worker();          // first line: makes this program a worker
+    // ...
+    let exe = std::env::current_exe()?;
+    let module = sandbox.compile_isolated(&bytes, &exe, Duration::from_secs(5))?;
+}
+```
+
+The worker returns a precompiled artifact over a pipe; the parent checks
+imports as usual. Loading the artifact is the crate's single `unsafe` block
+(`src/isolated.rs`, with its justification). A program that does not call
+`compile_worker` is detected and refused, never trusted.
+
+## Guarantees and limits
+
+- **Compile time:** only one property. A module reaches `run` only through
+  `compile`, so it has passed the checks. Rust types do not limit memory
+  or CPU.
+- **Run time:** enforced by Wasmtime (configured here) and by this crate.
+  [`THREAT_MODEL.md`](THREAT_MODEL.md) maps each threat to what enforces it.
+- **Not covered:**
+  - host functions that block their thread
+  - host allocations nobody charges
+  - compile time, unless you use `compile_isolated`
+  - a worker's memory while compiling: set an OS limit on it
+  - Wasmtime bugs
+  - side channels
+
+  If those matter, add OS isolation (process, seccomp, container, cgroup).
+- **Randomized testing:** `tests/random_guests.rs` generates valid modules
+  with `wasm-smith` and checks the budget and timeout hold for every one. 400
+  cases passed; CI runs 60.
+
+## Overhead
+
+`cargo bench --bench overhead`, same machine as above. The baseline is
+Wasmtime with a default `Config`: no fuel, no epochs, no limiter.
+
+| Benchmark | Wasmtime | hostbound | Cost |
+|---|---|---|---|
+| Instantiate and run an empty `_start` | 2.1 µs | 27.4 µs | +25 µs per run (WASI context, store limits, Tokio runtime) |
+| 10M-iteration loop | 5.65 ms | 10.09 ms | ~1.8x, fuel and epoch checks in generated code |
+| 100k host calls (with charge + release) | 0.44 ms | 1.12 ms | +6.8 ns per call |
+| Compile a small module | 0.94 ms | 1.52 ms | instrumented code generation + import check |
+
+Fuel is the largest cost on tight loops. It buys a deterministic CPU bound.
+The 25 µs per run matters only above tens of thousands of runs per second.
+
+## Status
+
+`0.1`: Wasmtime 51, MSRV 1.97.
+- WASI preview 1 modules, and WASI 0.2 `wasi:cli/command` components with
+  network grants.
+- Deterministic mode and out-of-process compilation.
+- The hostile suite is published separately as
+  [`wasm-hostile`](wasm-hostile/), and hostbound re-exports it.
+
+Planned next:
+- custom host functions for components (WIT)
+- limits on the component-model-async table
+- optional epoch-only CPU limiting
+
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the design and
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for versioning and releases.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
+
+[Wasmtime]: https://wasmtime.dev
+[GHSA-852m-cvvp-9p4w]: https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-852m-cvvp-9p4w

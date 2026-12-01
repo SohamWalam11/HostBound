@@ -1,0 +1,13 @@
+[package]
+name = "hostbound-component-guests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "WASI 0.2 test guests for hostbound. Regenerate the fixtures with build.ps1 / build.sh."
+
+# Built separately, for wasm32-wasip2.
+[workspace]
+
+[profile.release]
+opt-level = "s"
+strip = true

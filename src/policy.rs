@@ -1,0 +1,399 @@
+//! Sandbox policy: every limit and permission a guest runs under.
+//!
+//! A [`Policy`] is plain data. It is checked once by [`Policy::validate`]
+//! (called by [`Sandbox::new`](crate::Sandbox::new)) and then enforced by the
+//! runtime layer. Nothing here is a runtime guarantee on its own.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use crate::error::PolicyError;
+
+/// One WebAssembly page, in bytes.
+pub const WASM_PAGE: u64 = 64 * 1024;
+
+/// Minimum number of WASI resource-table slots a policy may configure.
+///
+/// WASI p1 places stdin, stdout, stderr and every preopen in the table before
+/// the guest runs, so a smaller table could not even start the guest.
+pub const MIN_WASI_RESOURCES: usize = 8;
+
+/// Limits and permissions for running one untrusted guest.
+///
+/// [`Policy::default`] is the strict profile: WASI is off, every limit is
+/// small, and nothing outside the guest's own memory is reachable.
+/// Loosen only the fields a workload needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct Policy {
+    /// Wasmtime fuel granted per run. Roughly one unit per Wasm instruction.
+    /// Fuel counts only guest code; time spent in host calls is bounded by
+    /// [`Policy::timeout_ms`] instead.
+    pub fuel: u64,
+
+    /// Wall-clock limit for instantiation plus execution, in milliseconds.
+    /// It also cancels WASI host calls that block, such as `poll_oneoff`
+    /// sleeps. It cannot preempt a custom host function that blocks its
+    /// thread.
+    pub timeout_ms: u64,
+
+    /// Shared byte budget per run. It is charged for guest linear-memory
+    /// growth, table growth, and every allocation a host function reports
+    /// through [`HostBudget::charge`](crate::HostBudget::charge).
+    pub memory_budget_bytes: u64,
+
+    /// Maximum elements in any single table.
+    pub max_table_elements: u64,
+
+    /// Maximum Wasm instances per run.
+    pub max_instances: usize,
+    /// Maximum tables per run.
+    pub max_tables: usize,
+    /// Maximum linear memories per run.
+    pub max_memories: usize,
+
+    /// Maximum native stack, in bytes, that guest code may use before it
+    /// traps with a stack overflow.
+    pub max_wasm_stack_bytes: usize,
+
+    /// Largest module binary, in bytes, that will be compiled. Compilation
+    /// runs in the host and cannot be interrupted, so this bounds it.
+    pub max_module_bytes: usize,
+
+    /// Maximum bytes a guest may make the host copy in one host call
+    /// (Wasmtime "hostcall fuel"). Wasmtime's default is 128 MiB.
+    pub max_hostcall_bytes: usize,
+
+    /// Bytes of stdout kept per run. Writes past this fail and the report
+    /// marks the stream truncated.
+    pub stdout_limit_bytes: usize,
+    /// Bytes of stderr kept per run.
+    pub stderr_limit_bytes: usize,
+
+    /// Function imports the guest may use besides WASI, as `(module, name)`.
+    /// Each must also be registered with
+    /// [`Sandbox::host_fn`](crate::Sandbox::host_fn). Registration alone does
+    /// not grant access.
+    pub allowed_host_imports: BTreeSet<(String, String)>,
+
+    /// WASI preview 1 access. `None` (the default) means a guest that
+    /// imports any WASI function is rejected before it runs.
+    pub wasi: Option<WasiPolicy>,
+
+    /// Makes WASI clocks and randomness reproducible. With `Some(seed)`, the
+    /// wall clock starts at 2000-01-01T00:00:00Z, both clocks advance 1 µs
+    /// per read, and random bytes come from a stream derived from `seed`. Together with
+    /// fuel, the same guest and input then produce the same output on every
+    /// run. Not suitable for guests that need real secrets.
+    pub deterministic_seed: Option<u64>,
+
+    /// Reuse compiled code across processes through Wasmtime's on-disk
+    /// compilation cache, in the user's cache directory (the same cache and trust
+    /// model as the `wasmtime` CLI), keyed by module contents and engine
+    /// settings. Needs the `cache` cargo feature. Off by default. Anyone who
+    /// can write to that directory can make the host run native code, so
+    /// enable it only where the user's cache directory is private to them.
+    pub compile_cache: bool,
+}
+
+/// WASI preview 1 permissions.
+///
+/// Network access is always denied: WASI p1 guests cannot open sockets, and
+/// the context is also built with TCP, UDP and name lookup disabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct WasiPolicy {
+    /// Arguments passed to the guest. The first is conventionally its name.
+    pub args: Vec<String>,
+    /// Environment variables visible to the guest. Nothing is inherited.
+    pub env: Vec<(String, String)>,
+    /// Host directories the guest may access. Empty means no filesystem.
+    pub preopens: Vec<Preopen>,
+    /// WASI function names that are rejected even though WASI is enabled,
+    /// for example `"poll_oneoff"` or `"path_open"`.
+    pub denied_functions: BTreeSet<String>,
+    /// Maximum live WASI handles (files, directories, streams). Wasmtime's
+    /// default is 1,000,000.
+    pub max_resources: usize,
+    /// Largest single `random_get` request, in bytes. Wasmtime's default is
+    /// 64 MiB.
+    pub max_random_bytes: u64,
+    /// Largest single file read or write buffer the host allocates, in bytes.
+    pub max_io_bytes: usize,
+    /// Network destinations a WASI 0.2 component may use. Empty (the default)
+    /// means no network: `wasi:sockets` still links, but every socket
+    /// operation fails. Each entry is an address or CIDR block with an optional
+    /// port:
+    /// - `127.0.0.1:8080`
+    /// - `10.0.0.0/8`
+    /// - `10.0.0.0/8:443`
+    /// - `::1`
+    /// - `[fd00::/8]:443`
+    ///
+    /// WASI preview 1 modules cannot open sockets either way.
+    pub network: Vec<String>,
+    /// Let a component resolve host names (`wasi:sockets/ip-name-lookup`).
+    /// The addresses it then connects to must still match `network`.
+    pub allow_name_lookup: bool,
+}
+
+/// A host directory exposed to the guest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Preopen {
+    /// Directory on the host. It must exist when a run starts.
+    pub host_path: PathBuf,
+    /// Name the guest sees, such as `"."` or `"/data"`.
+    pub guest_path: String,
+    /// When `true`, the guest cannot create, modify or delete anything.
+    pub read_only: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            fuel: 500_000_000,
+            timeout_ms: 5_000,
+            memory_budget_bytes: 64 * 1024 * 1024,
+            max_table_elements: 10_000,
+            max_instances: 1,
+            max_tables: 4,
+            max_memories: 1,
+            max_wasm_stack_bytes: 512 * 1024,
+            max_module_bytes: 16 * 1024 * 1024,
+            max_hostcall_bytes: 1024 * 1024,
+            stdout_limit_bytes: 1024 * 1024,
+            stderr_limit_bytes: 64 * 1024,
+            allowed_host_imports: BTreeSet::new(),
+            wasi: None,
+            deterministic_seed: None,
+            compile_cache: false,
+        }
+    }
+}
+
+impl Default for WasiPolicy {
+    fn default() -> Self {
+        Self {
+            args: Vec::new(),
+            env: Vec::new(),
+            preopens: Vec::new(),
+            denied_functions: BTreeSet::new(),
+            max_resources: 256,
+            max_random_bytes: 64 * 1024,
+            max_io_bytes: 64 * 1024,
+            network: Vec::new(),
+            allow_name_lookup: false,
+        }
+    }
+}
+
+/// Upper bound for [`Policy::timeout_ms`]: one hour.
+const MAX_TIMEOUT_MS: u64 = 60 * 60 * 1000;
+/// Bounds for [`Policy::max_wasm_stack_bytes`].
+const MIN_STACK: usize = 16 * 1024;
+const MAX_STACK: usize = 64 * 1024 * 1024;
+
+impl Policy {
+    /// The strict profile. Same as [`Policy::default`].
+    pub fn strict() -> Self {
+        Self::default()
+    }
+
+    /// Turns on WASI with the strict [`WasiPolicy::default`] and returns it
+    /// for further changes.
+    pub fn enable_wasi(&mut self) -> &mut WasiPolicy {
+        self.wasi.get_or_insert_with(WasiPolicy::default)
+    }
+
+    /// Grants the guest one host function import.
+    pub fn allow_host_import(&mut self, module: &str, name: &str) -> &mut Self {
+        self.allowed_host_imports
+            .insert((module.to_owned(), name.to_owned()));
+        self
+    }
+
+    /// Checks every field and returns all problems found, not just the first.
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        let mut problems = Vec::new();
+        let mut bad = |field: &'static str, msg: String| problems.push((field, msg));
+
+        if self.fuel == 0 {
+            bad("fuel", "must be greater than 0".into());
+        }
+        if self.timeout_ms == 0 || self.timeout_ms > MAX_TIMEOUT_MS {
+            bad(
+                "timeout_ms",
+                format!("must be between 1 and {MAX_TIMEOUT_MS}"),
+            );
+        }
+        if self.memory_budget_bytes < WASM_PAGE {
+            bad(
+                "memory_budget_bytes",
+                format!("must be at least one Wasm page ({WASM_PAGE} bytes)"),
+            );
+        }
+        if self.max_instances == 0 {
+            bad("max_instances", "must be at least 1".into());
+        }
+        if !(MIN_STACK..=MAX_STACK).contains(&self.max_wasm_stack_bytes) {
+            bad(
+                "max_wasm_stack_bytes",
+                format!("must be between {MIN_STACK} and {MAX_STACK}"),
+            );
+        }
+        if self.max_module_bytes == 0 {
+            bad("max_module_bytes", "must be greater than 0".into());
+        }
+        if self.compile_cache && !cfg!(feature = "cache") {
+            bad(
+                "compile_cache",
+                "needs hostbound built with the `cache` feature".into(),
+            );
+        }
+        if self.max_hostcall_bytes == 0 {
+            bad("max_hostcall_bytes", "must be greater than 0".into());
+        }
+        for (module, name) in &self.allowed_host_imports {
+            if module.is_empty() || name.is_empty() {
+                bad(
+                    "allowed_host_imports",
+                    "module and name must be non-empty".into(),
+                );
+            }
+            if is_wasi_module(module) {
+                bad(
+                    "allowed_host_imports",
+                    format!("`{module}` is WASI; configure it through `wasi` instead"),
+                );
+            }
+        }
+
+        if let Some(wasi) = &self.wasi {
+            let min = MIN_WASI_RESOURCES + wasi.preopens.len();
+            if wasi.max_resources < min {
+                bad(
+                    "wasi.max_resources",
+                    format!("must be at least {min} (stdio + preopens + headroom)"),
+                );
+            }
+            if wasi.max_io_bytes == 0 {
+                bad("wasi.max_io_bytes", "must be greater than 0".into());
+            }
+            for (key, _) in &wasi.env {
+                if key.is_empty() || key.contains('=') || key.contains('\0') {
+                    bad("wasi.env", format!("invalid variable name {key:?}"));
+                }
+            }
+            for g in &wasi.network {
+                if let Err(e) = crate::network::Grant::parse(g) {
+                    bad("wasi.network", e);
+                }
+            }
+            if wasi.allow_name_lookup && wasi.network.is_empty() {
+                bad(
+                    "wasi.allow_name_lookup",
+                    "name lookup needs at least one `network` grant to connect to".into(),
+                );
+            }
+            let mut seen = BTreeSet::new();
+            for p in &wasi.preopens {
+                if p.guest_path.is_empty() {
+                    bad("wasi.preopens", "guest_path must be non-empty".into());
+                }
+                if !seen.insert(p.guest_path.as_str()) {
+                    bad(
+                        "wasi.preopens",
+                        format!("guest_path {:?} is listed twice", p.guest_path),
+                    );
+                }
+            }
+        }
+
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(PolicyError { problems })
+        }
+    }
+}
+
+/// Returns `true` for import modules served by WASI preview 1.
+pub(crate) fn is_wasi_module(module: &str) -> bool {
+    module == "wasi_snapshot_preview1" || module == "wasi_unstable"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_is_valid() {
+        assert_eq!(Policy::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn default_has_no_wasi_and_no_imports() {
+        let p = Policy::default();
+        assert!(p.wasi.is_none());
+        assert!(p.allowed_host_imports.is_empty());
+    }
+
+    #[test]
+    fn reports_every_problem() {
+        let p = Policy {
+            fuel: 0,
+            timeout_ms: 0,
+            memory_budget_bytes: 1,
+            ..Policy::default()
+        };
+        let err = p.validate().unwrap_err();
+        let fields: Vec<_> = err.problems.iter().map(|(f, _)| *f).collect();
+        assert_eq!(fields, ["fuel", "timeout_ms", "memory_budget_bytes"]);
+    }
+
+    #[test]
+    fn rejects_tiny_resource_table() {
+        let mut p = Policy::default();
+        p.enable_wasi().max_resources = 2;
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_preopen() {
+        let mut p = Policy::default();
+        let pre = Preopen {
+            host_path: ".".into(),
+            guest_path: "/d".into(),
+            read_only: true,
+        };
+        p.enable_wasi().preopens = vec![pre.clone(), pre];
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_wasi_as_host_import() {
+        let mut p = Policy::default();
+        p.allow_host_import("wasi_snapshot_preview1", "fd_write");
+        assert!(p.validate().is_err());
+    }
+
+    #[cfg(not(feature = "cache"))]
+    #[test]
+    fn compile_cache_needs_the_feature() {
+        let p = Policy {
+            compile_cache: true,
+            ..Policy::default()
+        };
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_bad_env_key() {
+        let mut p = Policy::default();
+        p.enable_wasi().env = vec![("A=B".into(), "x".into())];
+        assert!(p.validate().is_err());
+    }
+}
