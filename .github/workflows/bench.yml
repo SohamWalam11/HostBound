@@ -1,0 +1,60 @@
+name: Bench
+
+# Linux numbers for the README's overhead and timing tables. Run by hand:
+# GitHub-hosted runners are shared VMs, so treat results as ranges.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            compare
+      - name: Machine
+        run: |
+          {
+            echo '### Machine'
+            echo '```'
+            lscpu | grep -E 'Model name|^CPU\(s\)'
+            uname -sr
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: cargo bench --bench overhead
+        run: |
+          cargo bench --bench overhead 2>&1 | tee bench.txt
+          {
+            echo '### cargo bench --bench overhead'
+            echo '```'
+            grep -E '^[a-z_0-9]+/[a-z_]+|time:' bench.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: compare --timing (3 runs)
+        run: |
+          cargo build --release --manifest-path compare/Cargo.toml
+          for i in 1 2 3; do
+            cargo run -q --release --manifest-path compare/Cargo.toml -- --timing
+          done 2>&1 | tee timing.txt
+          {
+            echo '### compare --timing'
+            echo '```'
+            cat timing.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-linux
+          path: |
+            bench.txt
+            timing.txt
