@@ -3,15 +3,11 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use wasmtime::component::ResourceTableError;
 use wasmtime::{
     AsContextMut, Caller, Config, Engine, ExternType, IntoFunc, Linker, Module, Store, Trap,
-    UpdateDeadline,
 };
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
@@ -21,8 +17,12 @@ use crate::budget::{HostBudget, Limiter};
 use crate::error::{DeniedImport, Error, Violation};
 use crate::policy::{Policy, is_wasi_module};
 
-/// How often the engine epoch advances. Bounds timeout precision.
-const EPOCH_TICK: Duration = Duration::from_millis(5);
+/// Fuel a guest burns between yields to the Tokio runtime. Each yield lets
+/// `tokio::time::timeout` check the wall-clock deadline, so this bounds how
+/// long guest code runs past it: about 100k instructions, well under 1 ms.
+/// Yielding reuses the fuel check compiled into the guest, so unlike epoch
+/// interruption it adds no code to loops.
+const YIELD_FUEL: u64 = 100_000;
 
 /// Stack left for host code (WASI, Wasmtime libcalls) on top of the guest's
 /// own stack limit. Matches Wasmtime's default gap (2 MiB - 512 KiB).
@@ -48,7 +48,6 @@ pub struct Sandbox<T: Send + 'static = ()> {
     pub(crate) policy: Policy,
     /// `(module, name)` of every function the linker can supply.
     provided: BTreeSet<(String, String)>,
-    _ticker: EpochTicker,
 }
 
 /// A module that passed size, validity and import checks for one sandbox.
@@ -211,15 +210,12 @@ impl<T: Send + 'static> Sandbox<T> {
             None => None,
         };
 
-        let ticker = EpochTicker::start(engine.clone())?;
-
         Ok(Self {
             engine,
             linker,
             component_linker,
             policy,
             provided,
-            _ticker: ticker,
         })
     }
 
@@ -228,21 +224,45 @@ impl<T: Send + 'static> Sandbox<T> {
         &self.policy
     }
 
-    /// A current-thread runtime for one blocking run. The I/O driver is
-    /// needed only for sockets, which only components with network grants
-    /// can open, so other runs skip its setup cost.
-    pub(crate) fn run_runtime(&self) -> std::io::Result<tokio::runtime::Runtime> {
-        let mut b = tokio::runtime::Builder::new_current_thread();
-        b.enable_time();
-        if self
+    /// Drives `fut` to completion on this thread's current-thread runtime.
+    ///
+    /// Each thread keeps its own runtime, built on first use, so concurrent
+    /// blocking runs on different threads stay independent (each drives its
+    /// own timer) and later runs skip the runtime's setup cost. The I/O driver
+    /// is needed only for sockets, which only components with network grants
+    /// can open, so there is one runtime with it and one without.
+    pub(crate) fn block_on<F: std::future::Future>(&self, fut: F) -> Result<F::Output, Error> {
+        use std::cell::OnceCell;
+        use tokio::runtime::{Builder, Runtime};
+        thread_local! {
+            static TIME: OnceCell<Runtime> = const { OnceCell::new() };
+            static TIME_IO: OnceCell<Runtime> = const { OnceCell::new() };
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Error::Setup(
+                "a blocking run was called inside a Tokio runtime; use the `_async` form".into(),
+            ));
+        }
+        let io = self
             .policy
             .wasi
             .as_ref()
-            .is_some_and(|w| !w.network.is_empty())
-        {
-            b.enable_io();
-        }
-        b.build()
+            .is_some_and(|w| !w.network.is_empty());
+        let slot = if io { &TIME_IO } else { &TIME };
+        slot.with(|cell| {
+            if cell.get().is_none() {
+                let mut b = Builder::new_current_thread();
+                b.enable_time();
+                if io {
+                    b.enable_io();
+                }
+                let _ = cell.set(b.build().map_err(setup)?);
+            }
+            let rt = cell
+                .get()
+                .ok_or_else(|| Error::Setup("runtime not initialized".into()))?;
+            Ok(rt.block_on(fut))
+        })
     }
 
     /// The underlying engine, for precompiling or inspecting modules.
@@ -317,6 +337,29 @@ impl<T: Send + 'static> Sandbox<T> {
         Ok(GuestModule { module })
     }
 
+    /// Like [`Sandbox::compile_isolated`], but compiles in `worker`, a worker
+    /// process kept alive between calls. Saves starting a process per
+    /// compile; see [`CompileWorker`](crate::CompileWorker) for the
+    /// trade-off.
+    pub fn compile_isolated_with(
+        &self,
+        bytes: &[u8],
+        worker: &crate::CompileWorker,
+        timeout: Duration,
+    ) -> Result<GuestModule, Error> {
+        if bytes.len() > self.policy.max_module_bytes {
+            return Err(Violation::ModuleTooLarge {
+                limit: self.policy.max_module_bytes,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        let artifact = worker.compile(bytes, self.policy.max_wasm_stack_bytes, timeout)?;
+        let module = crate::isolated::load(&self.engine, &artifact)?;
+        self.check_imports(&module)?;
+        Ok(GuestModule { module })
+    }
+
     fn check_imports(&self, module: &Module) -> Result<(), Violation> {
         let mut denied = Vec::new();
         for import in module.imports() {
@@ -385,10 +428,7 @@ impl<T: Send + 'static> Sandbox<T> {
                 "`run` was called inside a Tokio runtime; use `run_async`".into(),
             ));
         }
-        // A runtime per call keeps concurrent `run`s on different threads
-        // independent: each drives its own timer, so timeouts stay prompt.
-        let runtime = self.run_runtime().map_err(setup)?;
-        runtime.block_on(self.run_async(module, entry, stdin, data))
+        self.block_on(self.run_async(module, entry, stdin, data))?
     }
 
     /// Async form of [`Sandbox::run`]. Requires a Tokio runtime with the
@@ -422,8 +462,8 @@ impl<T: Send + 'static> Sandbox<T> {
         store.limiter(|s| &mut s.limiter);
         let (timeout, start) = arm_store(&mut store, policy)?;
 
-        // The epoch callback stops guest code; the Tokio timeout also stops
-        // WASI host calls that are waiting (sleeps, polls).
+        // Guest code yields every YIELD_FUEL units, so the Tokio timeout
+        // stops it as well as WASI host calls that are waiting (sleeps, polls).
         let run = execute(&self.linker, &mut store, &module.module, entry);
         let result = tokio::time::timeout(timeout, run).await;
         let elapsed = start.elapsed();
@@ -537,25 +577,19 @@ impl<T: Send + 'static> Sandbox<T> {
     }
 }
 
-/// Applies fuel, hostcall fuel and the epoch deadline to a fresh store.
+/// Applies fuel, hostcall fuel and the yield interval to a fresh store.
 /// Returns the wall-clock budget and the start instant.
 pub(crate) fn arm_store<S: 'static>(
     store: &mut Store<S>,
     policy: &Policy,
 ) -> Result<(Duration, Instant), Error> {
     store.set_fuel(policy.fuel).map_err(setup)?;
+    store
+        .fuel_async_yield_interval(Some(YIELD_FUEL))
+        .map_err(setup)?;
     store.set_hostcall_fuel(policy.max_hostcall_bytes);
     let timeout = Duration::from_millis(policy.timeout_ms);
     let start = Instant::now();
-    let deadline = start + timeout;
-    store.set_epoch_deadline(1);
-    store.epoch_deadline_callback(move |_| {
-        Ok(if Instant::now() >= deadline {
-            UpdateDeadline::Interrupt
-        } else {
-            UpdateDeadline::Yield(1)
-        })
-    });
     Ok((timeout, start))
 }
 
@@ -633,7 +667,6 @@ pub(crate) fn engine_for(max_wasm_stack_bytes: usize, cache: bool) -> Result<Eng
     let mut config = Config::new();
     config
         .consume_fuel(true)
-        .epoch_interruption(true)
         .max_wasm_stack(max_wasm_stack_bytes)
         .async_stack_size(max_wasm_stack_bytes + HOST_STACK_HEADROOM);
     // Wasm threads / shared memories are not compiled in: Wasmtime's
@@ -663,39 +696,4 @@ fn wasi_p1_functions(engine: &Engine) -> Result<Vec<(String, String)>, Error> {
 
 fn setup(e: impl std::fmt::Display) -> Error {
     Error::Setup(e.to_string())
-}
-
-/// Background thread that advances the engine epoch every [`EPOCH_TICK`].
-struct EpochTicker {
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl EpochTicker {
-    fn start(engine: Engine) -> Result<Self, Error> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let handle = std::thread::Builder::new()
-            .name("hostbound-epoch".into())
-            .spawn(move || {
-                while !flag.load(Ordering::Relaxed) {
-                    std::thread::sleep(EPOCH_TICK);
-                    engine.increment_epoch();
-                }
-            })
-            .map_err(setup)?;
-        Ok(Self {
-            stop,
-            handle: Some(handle),
-        })
-    }
-}
-
-impl Drop for EpochTicker {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
 }

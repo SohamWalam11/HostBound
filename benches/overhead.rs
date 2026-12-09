@@ -196,6 +196,14 @@ fn bench_components_and_isolation(c: &mut Criterion) {
                 .unwrap()
         })
     });
+    let pool = hostbound::CompileWorker::new(&exe, u32::MAX);
+    g.bench_function("reused_worker", |b| {
+        b.iter(|| {
+            sandbox
+                .compile_isolated_with(&wasm, &pool, Duration::from_secs(30))
+                .unwrap()
+        })
+    });
     g.finish();
 }
 

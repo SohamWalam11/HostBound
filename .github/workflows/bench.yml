@@ -4,6 +4,13 @@ name: Bench
 # GitHub-hosted runners are shared VMs, so treat results as ranges.
 on:
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: >-
+          Optional git ref to compare against. It is benched first in the
+          same job, and Criterion reports the change for each benchmark.
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -16,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -31,13 +40,25 @@ jobs:
             uname -sr
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: cargo bench --bench overhead
+      - name: cargo bench --bench overhead (baseline)
+        if: inputs.baseline != ''
+        env:
+          BASELINE: ${{ inputs.baseline }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
-          cargo bench --bench overhead 2>&1 | tee bench.txt
+          git worktree add ../baseline "$BASELINE"
+          cd ../baseline
+          cargo bench --bench overhead -- --save-baseline base 2>&1 | tee "$GITHUB_WORKSPACE/bench-baseline.txt"
+      - name: cargo bench --bench overhead
+        env:
+          COMPARE: ${{ inputs.baseline != '' && '--baseline-lenient base' || '' }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          cargo bench --bench overhead -- $COMPARE 2>&1 | tee bench.txt
           {
             echo '### cargo bench --bench overhead'
             echo '```'
-            grep -E '^[a-z_0-9]+/[a-z_]+|time:' bench.txt
+            grep -E '^[a-z_0-9]+/[a-z_]+|time:|change:|improved|regressed|No change' bench.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: compare --timing (3 runs)
@@ -57,4 +78,6 @@ jobs:
           name: bench-linux
           path: |
             bench.txt
+            bench-baseline.txt
             timing.txt
+          if-no-files-found: ignore

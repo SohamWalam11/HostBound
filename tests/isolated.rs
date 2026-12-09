@@ -73,5 +73,41 @@ fn main() {
         "{err}"
     );
     println!("ok: non-worker rejected");
-    println!("isolated: 5 passed");
+
+    // 6. A reusable worker compiles several modules, survives an invalid
+    // module, and is replaced after a missed deadline.
+    let pool = hostbound::CompileWorker::new(&exe, 100);
+    for _ in 0..3 {
+        let m = sandbox
+            .compile_isolated_with(&wasm, &pool, Duration::from_secs(30))
+            .expect("reused worker compile");
+        assert!(matches!(
+            sandbox.run(&m, "_start", b"", ()).expect("run").outcome,
+            Outcome::Violation(_)
+        ));
+    }
+    let err = sandbox
+        .compile_isolated_with(b"\0asm\x01\0\0\0\xff", &pool, Duration::from_secs(30))
+        .err()
+        .expect("invalid module");
+    assert!(matches!(err, Error::InvalidModule(_)), "{err}");
+    sandbox
+        .compile_isolated_with(&wasm, &pool, Duration::from_secs(30))
+        .expect("worker still serves after an invalid module");
+    let err = sandbox
+        .compile_isolated_with(&slow, &pool, Duration::from_millis(20))
+        .err()
+        .expect("deadline must fire");
+    assert_eq!(err.violation_kind(), Some(ViolationKind::CompileTimeout));
+    sandbox
+        .compile_isolated_with(&wasm, &pool, Duration::from_secs(30))
+        .expect("a new worker replaces the killed one");
+    let not_worker = hostbound::CompileWorker::new(not_worker, 10);
+    assert!(
+        sandbox
+            .compile_isolated_with(&wasm, &not_worker, Duration::from_secs(30))
+            .is_err()
+    );
+    println!("ok: reusable worker");
+    println!("isolated: 6 passed");
 }
