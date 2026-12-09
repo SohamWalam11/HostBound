@@ -207,7 +207,111 @@ fn bench_components_and_isolation(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench, bench_components_and_isolation);
+/// Where `startup/hostbound`'s time goes: each step adds one thing hostbound
+/// does on top of the plain sync run in `startup/wasmtime`.
+fn bench_startup_breakdown(c: &mut Criterion) {
+    use wasmtime::Config;
+    use wasmtime_wasi::WasiCtxBuilder;
+    use wasmtime_wasi::p1::WasiP1Ctx;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let mut g = c.benchmark_group("startup_breakdown");
+
+    // 1. Async instantiate + call (fiber stacks), default config.
+    let engine = Engine::default();
+    let linker: Linker<()> = Linker::new(&engine);
+    let module = Module::new(&engine, EMPTY).unwrap();
+    g.bench_function("1_async", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let mut store = Store::new(&engine, ());
+                let i = linker.instantiate_async(&mut store, &module).await.unwrap();
+                let f = i.get_typed_func::<(), ()>(&mut store, "_start").unwrap();
+                f.call_async(&mut store, ()).await.unwrap();
+            })
+        })
+    });
+
+    // 2. + hostbound's engine config: fuel, 2 MiB async stacks.
+    let mut config = Config::new();
+    config
+        .consume_fuel(true)
+        .max_wasm_stack(512 * 1024)
+        .async_stack_size(512 * 1024 + 1536 * 1024);
+    let engine = Engine::new(&config).unwrap();
+    let linker: Linker<()> = Linker::new(&engine);
+    let module = Module::new(&engine, EMPTY).unwrap();
+    g.bench_function("2_fuel_stack", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let mut store = Store::new(&engine, ());
+                store.set_fuel(u64::MAX / 2).unwrap();
+                store.fuel_async_yield_interval(Some(100_000)).unwrap();
+                let i = linker.instantiate_async(&mut store, &module).await.unwrap();
+                let f = i.get_typed_func::<(), ()>(&mut store, "_start").unwrap();
+                f.call_async(&mut store, ()).await.unwrap();
+            })
+        })
+    });
+
+    // 3. + a timeout around the run.
+    g.bench_function("3_timeout", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let mut store = Store::new(&engine, ());
+                store.set_fuel(u64::MAX / 2).unwrap();
+                store.fuel_async_yield_interval(Some(100_000)).unwrap();
+                let run = async {
+                    let i = linker.instantiate_async(&mut store, &module).await.unwrap();
+                    let f = i.get_typed_func::<(), ()>(&mut store, "_start").unwrap();
+                    f.call_async(&mut store, ()).await.unwrap();
+                };
+                tokio::time::timeout(Duration::from_secs(60), run)
+                    .await
+                    .unwrap();
+            })
+        })
+    });
+
+    // 4. + a WASI p1 context with memory pipes, as store data.
+    let wlinker: Linker<WasiP1Ctx> = Linker::new(&engine);
+    g.bench_function("4_wasi_ctx", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let ctx = WasiCtxBuilder::new()
+                    .stdin(MemoryInputPipe::new(Vec::new()))
+                    .stdout(MemoryOutputPipe::new(1 << 20))
+                    .stderr(MemoryOutputPipe::new(1 << 20))
+                    .build_p1();
+                let mut store = Store::new(&engine, ctx);
+                store.set_fuel(u64::MAX / 2).unwrap();
+                store.fuel_async_yield_interval(Some(100_000)).unwrap();
+                let run = async {
+                    let i = wlinker
+                        .instantiate_async(&mut store, &module)
+                        .await
+                        .unwrap();
+                    let f = i.get_typed_func::<(), ()>(&mut store, "_start").unwrap();
+                    f.call_async(&mut store, ()).await.unwrap();
+                };
+                tokio::time::timeout(Duration::from_secs(60), run)
+                    .await
+                    .unwrap();
+            })
+        })
+    });
+    g.finish();
+}
+
+criterion_group!(
+    benches,
+    bench,
+    bench_components_and_isolation,
+    bench_startup_breakdown
+);
 
 fn main() {
     // Returns at once unless this process was started as a compile worker.

@@ -11,12 +11,21 @@ on:
           same job, and Criterion reports the change for each benchmark.
         required: false
         default: ""
+      filter:
+        description: Optional Criterion filter (regex), e.g. compile_isolated
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    # pipefail, so a crash behind `| tee` fails the step.
+    shell: bash
 
 jobs:
   linux:
@@ -44,17 +53,19 @@ jobs:
         if: inputs.baseline != ''
         env:
           BASELINE: ${{ inputs.baseline }}
+          FILTER: ${{ inputs.filter }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           git worktree add ../baseline "$BASELINE"
           cd ../baseline
-          cargo bench --bench overhead -- --save-baseline base 2>&1 | tee "$GITHUB_WORKSPACE/bench-baseline.txt"
+          cargo bench --bench overhead -- $FILTER --save-baseline base 2>&1 | tee "$GITHUB_WORKSPACE/bench-baseline.txt"
       - name: cargo bench --bench overhead
         env:
           COMPARE: ${{ inputs.baseline != '' && '--baseline-lenient base' || '' }}
+          FILTER: ${{ inputs.filter }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
-          cargo bench --bench overhead -- $COMPARE 2>&1 | tee bench.txt
+          cargo bench --bench overhead -- $FILTER $COMPARE 2>&1 | tee bench.txt
           {
             echo '### cargo bench --bench overhead'
             echo '```'
@@ -62,6 +73,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: compare --timing (3 runs)
+        if: inputs.filter == ''
         run: |
           cargo build --release --manifest-path compare/Cargo.toml
           for i in 1 2 3; do
