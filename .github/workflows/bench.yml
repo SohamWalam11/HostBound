@@ -54,16 +54,20 @@ jobs:
         env:
           BASELINE: ${{ inputs.baseline }}
           FILTER: ${{ inputs.filter }}
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          # Its own target dir: both checkouts give the bench binary the same
+          # name, and a shared dir let Cargo run one build for both sides.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-baseline
+          CRITERION_HOME: ${{ github.workspace }}/criterion
         run: |
           git worktree add ../baseline "$BASELINE"
           cd ../baseline
+          git log -1 --format='baseline: %h %s'
           cargo bench --bench overhead -- $FILTER --save-baseline base 2>&1 | tee "$GITHUB_WORKSPACE/bench-baseline.txt"
       - name: cargo bench --bench overhead
         env:
           COMPARE: ${{ inputs.baseline != '' && '--baseline-lenient base' || '' }}
           FILTER: ${{ inputs.filter }}
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          CRITERION_HOME: ${{ github.workspace }}/criterion
         run: |
           cargo bench --bench overhead -- $FILTER $COMPARE 2>&1 | tee bench.txt
           {
