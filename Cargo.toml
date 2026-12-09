@@ -1,6 +1,6 @@
 [package]
 name = "hostbound"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.97"
 description = "Run untrusted WebAssembly on Wasmtime with a validated policy, one shared memory budget for guest and host allocations, and a hostile-guest audit suite."

@@ -86,7 +86,7 @@ Harness: [`compare/`](compare/), run with
 identical across three runs on an idle machine. Under heavy CPU load the
 harness's 3 s watchdog can add spurious failures for the slower embedders.
 
-| Guest | Extism 1.41.0 | boxwren 0.2.5 | hostbound 0.1.0 |
+| Guest | Extism 1.41.0 | boxwren 0.2.5 | hostbound 0.1.1 |
 |---|---|---|---|
 | `huge-initial-table` | runs | runs | `TableLimit` |
 | `oversized-module` (20 MiB) | compiled | compiled (its cap is 32 MiB) | `ModuleTooLarge` (cap 16 MiB) |
@@ -103,14 +103,23 @@ WASI being linked synchronously.
 Per-run cost on an empty WASI command, measured with
 `cargo run --release --manifest-path compare/Cargo.toml -- --timing`. Each
 run times 300 calls one by one, after 20 warm-up calls. The tool prints the
-mean, p50, p95 and p99. The ranges below are p50 and p99 over 6 runs:
+mean, p50, p95 and p99. Windows 11 laptop, p50 and p99 ranges over 6 runs:
 
-| | Extism 1.41.0 | boxwren 0.2.5 | hostbound 0.1.0 |
+| | Extism 1.41.0 | boxwren 0.2.5 | hostbound 0.1.1 |
 |---|---|---|---|
 | Run a module already compiled, p50 | 286–852 µs (`CompiledPlugin`) | 329–1007 µs (internal module cache) | **53–66 µs** |
 | Run a module already compiled, p99 | 0.72–1.80 ms | 1.29–48.7 ms | **0.13–0.41 ms** |
 | Compile and run new bytes every call, p50 | 1.9–3.4 ms | n/a (cached after the first call) | 1.07–2.01 ms |
 | Compile and run new bytes every call, p99 | 5.2–9.2 ms | n/a | 2.3–9.0 ms |
+
+Linux, GitHub-hosted `ubuntu-latest` runner, ranges over 3 runs:
+
+| | Extism 1.41.0 | boxwren 0.2.5 | hostbound 0.1.1 |
+|---|---|---|---|
+| Run a module already compiled, p50 | 149–158 µs | 66–124 µs | **16–18 µs** |
+| Run a module already compiled, p99 | 227–246 µs | 95–148 µs | **27–37 µs** |
+| Compile and run new bytes every call, p50 | 566–628 µs | n/a | 552–594 µs |
+| Compile and run new bytes every call, p99 | 0.88–1.17 ms | n/a | 0.66–0.74 ms |
 
 boxwren has no separate compile step. Its `execute` takes bytes and caches
 the compiled module, so its row 1 figure is its normal repeated-call cost.
@@ -269,6 +278,20 @@ imports as usual. Loading the artifact is the crate's single `unsafe` block
 `cargo bench --bench overhead`, same machine as above. The baseline is
 Wasmtime with a default `Config`: no fuel, no epochs, no limiter.
 
+How these numbers were taken:
+
+- Windows 11 laptop, Intel Core 5 120U, on AC power, nothing else running.
+  Windows "Balanced" is the only power plan on this machine, so turbo and
+  thermal limits are not pinned. Expect 20–50% run-to-run variation; the
+  timing table above gives ranges for that reason.
+- Criterion warms up for 3 s, then takes 100 samples (20 for
+  `compile_isolated`). It passes each closure's return value through
+  `black_box`. Every iteration also builds a `Store` and calls into the
+  guest, which writes host state, so no work can be optimized away.
+- Linux figures come from `.github/workflows/bench.yml`, run by hand on a
+  GitHub-hosted `ubuntu-latest` runner. That is a shared VM, so read them
+  as a second platform's shape, not as exact costs.
+
 | Benchmark | Wasmtime | hostbound | Cost |
 |---|---|---|---|
 | Instantiate and run an empty `_start` | 2.9 µs | 19.5 µs | +17 µs per run (WASI context, store limits, Tokio runtime) |
@@ -285,9 +308,23 @@ process with hostbound:
 |---|---|---|---|
 | Compile the 10M-iteration module | 0.87 ms | 14.2 ms | +13 ms per compile (start the worker, send bytes, load the artifact) |
 
+The same benches on Linux (GitHub-hosted `ubuntu-latest`):
+
+| Benchmark | Wasmtime | hostbound | Cost |
+|---|---|---|---|
+| Instantiate and run an empty `_start` | 1.16 µs | 17.4 µs | +16 µs per run |
+| 10M-iteration loop | 3.66 ms | 11.70 ms | ~3.2x |
+| 100k host calls (with charge + release) | 0.35 ms | 0.65 ms | +2.9 ns per call |
+| Compile a small module | 0.38 ms | 0.72 ms | |
+| Instantiate and run a WASI 0.2 component (`echo.wasm`) | 77 µs | 96 µs | +19 µs per run |
+| `compile_isolated` vs `compile` (10M-iteration module) | 0.69 ms | 5.42 ms | +4.7 ms per compile |
+
+Process start is cheaper on Linux, so the worker costs a third of what it
+costs on Windows. The fuel loop costs more there relative to the baseline.
+
 Fuel is the largest cost on tight loops. It buys a deterministic CPU bound.
 The 17 µs per run matters only above tens of thousands of runs per second.
-The 13 ms worker cost is paid once per module, not per run.
+The worker cost (5–13 ms) is paid once per module, not per run.
 
 ## Status
 
