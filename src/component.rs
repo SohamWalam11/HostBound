@@ -6,11 +6,13 @@
 //! modules ([`Sandbox::host_fn`]); for components they would need WIT
 //! bindings and are not supported yet.
 
+use std::any::Any;
+use std::sync::Arc;
 use std::time::Instant;
 
 use wasmtime::Store;
 use wasmtime::component::{Component, Linker, ResourceTable};
-use wasmtime_wasi::p2::bindings::Command;
+use wasmtime_wasi::p2::bindings::{Command, CommandPre};
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
@@ -29,6 +31,10 @@ const COMPONENT_MIN_ITEMS: usize = 32;
 #[derive(Clone)]
 pub struct GuestComponent {
     component: Component,
+    /// The component already linked against the compiling sandbox's WASI
+    /// linker (a `CommandPre<ComponentState<T>>`), so a run only instantiates.
+    /// Type-erased because `GuestComponent` is not generic over `T`.
+    pre: Arc<dyn Any + Send + Sync>,
 }
 
 impl GuestComponent {
@@ -107,14 +113,25 @@ impl<T: Send + 'static> Sandbox<T> {
                 Err(Violation::ImportDenied(denied).into())
             };
         };
-        if let Err(e) = linker.instantiate_pre(&component) {
-            let first = format!("{e:#}");
-            let first = first.lines().next().unwrap_or("").to_owned();
-            return Err(
-                Violation::ImportDenied(vec![deny(&first, "not provided by WASI 0.2")]).into(),
-            );
-        }
-        Ok(GuestComponent { component })
+        let pre = match linker.instantiate_pre(&component) {
+            Ok(pre) => pre,
+            Err(e) => {
+                let first = format!("{e:#}");
+                let first = first.lines().next().unwrap_or("").to_owned();
+                return Err(Violation::ImportDenied(vec![deny(
+                    &first,
+                    "not provided by WASI 0.2",
+                )])
+                .into());
+            }
+        };
+        let pre = CommandPre::new(pre).map_err(|e| {
+            Error::Setup(format!("component does not export `wasi:cli/run`: {e:#}"))
+        })?;
+        Ok(GuestComponent {
+            component,
+            pre: Arc::new(pre),
+        })
     }
 
     /// Runs a component's `wasi:cli/run` with `stdin`. A `run` that returns
@@ -131,10 +148,7 @@ impl<T: Send + 'static> Sandbox<T> {
                     .into(),
             ));
         }
-        let runtime = self
-            .run_runtime()
-            .map_err(|e| Error::Setup(e.to_string()))?;
-        runtime.block_on(self.run_component_async(component, stdin, data))
+        self.block_on(self.run_component_async(component, stdin, data))?
     }
 
     /// Async form of [`Sandbox::run_component`]. Requires a Tokio runtime
@@ -174,8 +188,17 @@ impl<T: Send + 'static> Sandbox<T> {
         let (timeout, start) = arm_store(&mut store, policy)?;
 
         let run = async {
-            let command =
-                Command::instantiate_async(&mut store, &component.component, linker).await?;
+            // The pre-linked form exists for components this sandbox (same
+            // engine and `T`) compiled; anything else links here.
+            let command = match component
+                .pre
+                .downcast_ref::<CommandPre<ComponentState<T>>>()
+            {
+                Some(pre) if wasmtime::Engine::same(pre.engine(), &self.engine) => {
+                    pre.instantiate_async(&mut store).await?
+                }
+                _ => Command::instantiate_async(&mut store, &component.component, linker).await?,
+            };
             command.wasi_cli_run().call_run(&mut store).await
         };
         let result = tokio::time::timeout(timeout, run).await;
