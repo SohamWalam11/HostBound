@@ -30,8 +30,10 @@ advisories for this class:
 
 - [GHSA-852m-cvvp-9p4w] (CVE-2026-27204), guest-controlled resource
   exhaustion in WASI
-- CVE-2026-115389, a hostcall-fuel bypass
-- CVE-2026-119134, component handle tables not charged to `ResourceLimiter`
+- [GHSA-jqpg-j7w6-42pr] (CVE-2026-115389), dynamic record lifting can
+  allocate beyond the hostcall fuel limit
+- [GHSA-q554-3cjc-rx7p] (no CVE assigned), component-model handle tables
+  capped only per instance and charged to no limit
 
 The fixes added limits, but kept Wasmtime's defaults permissive so existing
 embedders would not break. Defaults in Wasmtime 51:
@@ -100,12 +102,15 @@ WASI being linked synchronously.
 
 Per-run cost on an empty WASI command, measured with
 `cargo run --release --manifest-path compare/Cargo.toml -- --timing`. Each
-figure is the mean of 300 calls, and the range is over 3 runs:
+run times 300 calls one by one, after 20 warm-up calls. The tool prints the
+mean, p50, p95 and p99. The ranges below are p50 and p99 over 6 runs:
 
 | | Extism 1.41.0 | boxwren 0.2.5 | hostbound 0.1.0 |
 |---|---|---|---|
-| Run a module already compiled | 257–267 µs (`CompiledPlugin`) | 235–259 µs (internal module cache) | **50–63 µs** |
-| Compile and run new bytes every call | 1.5–2.0 ms | n/a (cached after the first call) | 0.93–0.99 ms |
+| Run a module already compiled, p50 | 286–852 µs (`CompiledPlugin`) | 329–1007 µs (internal module cache) | **53–66 µs** |
+| Run a module already compiled, p99 | 0.72–1.80 ms | 1.29–48.7 ms | **0.13–0.41 ms** |
+| Compile and run new bytes every call, p50 | 1.9–3.4 ms | n/a (cached after the first call) | 1.07–2.01 ms |
+| Compile and run new bytes every call, p99 | 5.2–9.2 ms | n/a | 2.3–9.0 ms |
 
 boxwren has no separate compile step. Its `execute` takes bytes and caches
 the compiled module, so its row 1 figure is its normal repeated-call cost.
@@ -266,13 +271,23 @@ Wasmtime with a default `Config`: no fuel, no epochs, no limiter.
 
 | Benchmark | Wasmtime | hostbound | Cost |
 |---|---|---|---|
-| Instantiate and run an empty `_start` | 2.1 µs | 27.4 µs | +25 µs per run (WASI context, store limits, Tokio runtime) |
-| 10M-iteration loop | 5.65 ms | 10.09 ms | ~1.8x, fuel and epoch checks in generated code |
-| 100k host calls (with charge + release) | 0.44 ms | 1.12 ms | +6.8 ns per call |
-| Compile a small module | 0.94 ms | 1.52 ms | instrumented code generation + import check |
+| Instantiate and run an empty `_start` | 2.9 µs | 19.5 µs | +17 µs per run (WASI context, store limits, Tokio runtime) |
+| 10M-iteration loop | 4.28 ms | 10.47 ms | ~2.4x, fuel and epoch checks in generated code |
+| 100k host calls (with charge + release) | 0.41 ms | 0.70 ms | +2.9 ns per call |
+| Compile a small module | 0.55 ms | 1.30 ms | instrumented code generation + import check |
+| Instantiate and run a WASI 0.2 component (`echo.wasm`, 100 KB) | 79 µs | 175 µs | +96 µs per run (limiter, handle caps, async WASI, Tokio runtime) |
+
+Each figure is Criterion's median estimate. `compile_isolated` compiles in a
+worker process; the same bench measures what that costs over compiling in
+process with hostbound:
+
+| Benchmark | `compile` | `compile_isolated` | Cost |
+|---|---|---|---|
+| Compile the 10M-iteration module | 0.87 ms | 14.2 ms | +13 ms per compile (start the worker, send bytes, load the artifact) |
 
 Fuel is the largest cost on tight loops. It buys a deterministic CPU bound.
-The 25 µs per run matters only above tens of thousands of runs per second.
+The 17 µs per run matters only above tens of thousands of runs per second.
+The 13 ms worker cost is paid once per module, not per run.
 
 ## Status
 
@@ -298,3 +313,5 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 
 [Wasmtime]: https://wasmtime.dev
 [GHSA-852m-cvvp-9p4w]: https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-852m-cvvp-9p4w
+[GHSA-jqpg-j7w6-42pr]: https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-jqpg-j7w6-42pr
+[GHSA-q554-3cjc-rx7p]: https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-q554-3cjc-rx7p

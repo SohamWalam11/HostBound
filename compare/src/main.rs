@@ -152,16 +152,48 @@ fn boxwren_run(bytes: &[u8], dir: &Path) -> Observed {
 
 // ------------------------------------------------------------------ main
 
-/// Mean wall time of `f` over `n` calls, after 20 warm-up calls.
-fn mean(n: u32, mut f: impl FnMut()) -> Duration {
+/// Wall time per call over `n` calls, after 20 warm-up calls.
+struct Timing {
+    mean: Duration,
+    p50: Duration,
+    p95: Duration,
+    p99: Duration,
+}
+
+impl std::fmt::Display for Timing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let us = |d: Duration| d.as_secs_f64() * 1e6;
+        write!(
+            f,
+            "{:>9.1} {:>9.1} {:>9.1} {:>9.1}",
+            us(self.mean),
+            us(self.p50),
+            us(self.p95),
+            us(self.p99)
+        )
+    }
+}
+
+fn measure(n: u32, mut f: impl FnMut()) -> Timing {
     for _ in 0..20 {
         f();
     }
-    let start = std::time::Instant::now();
-    for _ in 0..n {
-        f();
+    let mut samples: Vec<Duration> = (0..n)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            f();
+            start.elapsed()
+        })
+        .collect();
+    samples.sort();
+    // Nearest-rank percentile.
+    let pct = |p: f64| samples[((p * f64::from(n)).ceil() as usize).clamp(1, samples.len()) - 1];
+    Timing {
+        mean: samples.iter().sum::<Duration>() / n,
+        p50: pct(0.50),
+        p95: pct(0.95),
+        p99: pct(0.99),
     }
-    start.elapsed() / n
 }
 
 /// Per-call cost of compile + run of a trivial WASI command, through each
@@ -176,10 +208,10 @@ fn timing(dir: &Path) -> anyhow::Result<()> {
     wasm.extend_from_slice(b"_start");
     wasm.extend_from_slice(&[0, 0, 10, 4, 1, 2, 0, 0x0b]);
 
-    let ex = mean(N, || {
+    let ex = measure(N, || {
         assert_eq!(extism_run(&wasm, dir), Observed::Exit(0));
     });
-    let bx = mean(N, || {
+    let bx = measure(N, || {
         assert_eq!(boxwren_run(&wasm, dir), Observed::Exit(0));
     });
     let mut policy = Policy {
@@ -192,7 +224,7 @@ fn timing(dir: &Path) -> anyhow::Result<()> {
         read_only: false,
     }];
     let sandbox: Sandbox = Sandbox::new(policy)?;
-    let hb = mean(N, || {
+    let hb = measure(N, || {
         let m = sandbox.compile(&wasm).unwrap();
         assert!(matches!(
             sandbox.run(&m, "_start", b"", ()).unwrap().outcome,
@@ -200,7 +232,7 @@ fn timing(dir: &Path) -> anyhow::Result<()> {
         ));
     });
     let m = sandbox.compile(&wasm)?;
-    let hb_run = mean(N, || {
+    let hb_run = measure(N, || {
         sandbox.run(&m, "_start", b"", ()).unwrap();
     });
     // Extism's compile-once path: CompiledPlugin, then a Plugin per run.
@@ -213,18 +245,21 @@ fn timing(dir: &Path) -> anyhow::Result<()> {
             .with_wasi(true)
             .with_fuel_limit(FUEL),
     )?;
-    let ex_run = mean(N, || {
+    let ex_run = measure(N, || {
         let mut p = extism::Plugin::new_from_compiled(&compiled).unwrap();
         p.call::<&[u8], &[u8]>("_start", b"").unwrap();
     });
-    println!("== per call, compile + run, empty WASI command, mean of {N}");
-    println!("Extism 1.41.0      {:>9.1} us", ex.as_secs_f64() * 1e6);
-    println!("boxwren 0.2.5      {:>9.1} us", bx.as_secs_f64() * 1e6);
-    println!("hostbound 0.1.0    {:>9.1} us", hb.as_secs_f64() * 1e6);
-    println!("== per call, module compiled once");
-    println!("Extism 1.41.0      {:>9.1} us", ex_run.as_secs_f64() * 1e6);
+    let head = format!("{:>9} {:>9} {:>9} {:>9}", "mean", "p50", "p95", "p99");
+    println!("== per call, compile + run, empty WASI command, {N} calls (us)");
+    println!("                   {head}");
+    println!("Extism 1.41.0      {ex}");
+    println!("boxwren 0.2.5      {bx}");
+    println!("hostbound 0.1.0    {hb}");
+    println!("== per call, module compiled once (us)");
+    println!("                   {head}");
+    println!("Extism 1.41.0      {ex_run}");
     println!("boxwren 0.2.5      (no compile-once API: execute takes bytes)");
-    println!("hostbound 0.1.0    {:>9.1} us", hb_run.as_secs_f64() * 1e6);
+    println!("hostbound 0.1.0    {hb_run}");
     Ok(())
 }
 

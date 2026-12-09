@@ -6,10 +6,18 @@
 //! ```text
 //! cargo bench --bench overhead
 //! ```
+//!
+//! The bench binary is also its own compile worker for `compile_isolated`.
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use std::time::Duration;
+
+use criterion::{Criterion, criterion_group};
 use hostbound::wasmtime::{self, Caller, Engine, Linker, Module, Store};
 use hostbound::{Policy, Sandbox, SandboxState};
+use wasmtime::component::{Component, ResourceTable};
+use wasmtime_wasi::p2::bindings::sync::Command;
+use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
+use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 const EMPTY: &str = r#"(module (func (export "_start")))"#;
 
@@ -99,5 +107,103 @@ fn bench(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench);
-criterion_main!(benches);
+/// `tests/fixtures/components/echo.wasm`: upper-cases stdin, exits 3.
+fn echo_component() -> Vec<u8> {
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/components/echo.wasm"
+    );
+    std::fs::read(p).unwrap()
+}
+
+struct RawWasi {
+    ctx: WasiCtx,
+    table: ResourceTable,
+}
+
+impl WasiView for RawWasi {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.ctx,
+            table: &mut self.table,
+        }
+    }
+}
+
+/// Plain Wasmtime: sync WASI 0.2 linker, no limits.
+fn raw_component_run(
+    engine: &Engine,
+    linker: &wasmtime::component::Linker<RawWasi>,
+    component: &Component,
+) {
+    let ctx = WasiCtx::builder()
+        .stdin(MemoryInputPipe::new(&b"hello"[..]))
+        .stdout(MemoryOutputPipe::new(4096))
+        .stderr(MemoryOutputPipe::new(4096))
+        .args(&["echo", "a"])
+        .build();
+    let state = RawWasi {
+        ctx,
+        table: ResourceTable::new(),
+    };
+    let mut store = Store::new(engine, state);
+    let command = Command::instantiate(&mut store, component, linker).unwrap();
+    // The guest exits with code 3, which surfaces as an error here.
+    let _ = command.wasi_cli_run().call_run(&mut store);
+}
+
+/// Component instantiation + run, and out-of-process compilation.
+fn bench_components_and_isolation(c: &mut Criterion) {
+    let bytes = echo_component();
+
+    let engine = Engine::default();
+    let mut raw_linker = wasmtime::component::Linker::new(&engine);
+    wasmtime_wasi::p2::add_to_linker_sync(&mut raw_linker).unwrap();
+    let raw = Component::new(&engine, &bytes).unwrap();
+
+    let mut p = Policy {
+        timeout_ms: 60_000,
+        ..Policy::default()
+    };
+    p.enable_wasi().args = vec!["echo".into(), "a".into()];
+    let sandbox: Sandbox = Sandbox::new(p).unwrap();
+    let guarded = sandbox.compile_component(&bytes).unwrap();
+
+    let mut g = c.benchmark_group("component_run");
+    g.bench_function("wasmtime", |b| {
+        b.iter(|| raw_component_run(&engine, &raw_linker, &raw))
+    });
+    g.bench_function("hostbound", |b| {
+        b.iter(|| {
+            let r = sandbox.run_component(&guarded, b"hello", ()).unwrap();
+            assert!(matches!(r.outcome, hostbound::Outcome::Exited(3)));
+        })
+    });
+    g.finish();
+
+    // Same small module both ways; the difference is the worker process
+    // (spawn, pipe the bytes in, read the artifact back, deserialize).
+    let wasm = wat::parse_str(COMPUTE).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let sandbox: Sandbox = Sandbox::new(Policy::default()).unwrap();
+    let mut g = c.benchmark_group("compile_isolated");
+    g.sample_size(20);
+    g.bench_function("in_process", |b| b.iter(|| sandbox.compile(&wasm).unwrap()));
+    g.bench_function("worker_process", |b| {
+        b.iter(|| {
+            sandbox
+                .compile_isolated(&wasm, &exe, Duration::from_secs(30))
+                .unwrap()
+        })
+    });
+    g.finish();
+}
+
+criterion_group!(benches, bench, bench_components_and_isolation);
+
+fn main() {
+    // Returns at once unless this process was started as a compile worker.
+    hostbound::compile_worker();
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+}
