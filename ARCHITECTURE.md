@@ -21,10 +21,9 @@ with a single implementation would be speculative.
 ```
 Sandbox::new(policy)
   ├─ policy.validate()                       every field, all errors
-  ├─ Engine: consume_fuel, epoch_interruption, max_wasm_stack, async stack
+  ├─ Engine: consume_fuel, max_wasm_stack, async stack
   ├─ Linker: WASI p1 (async) if policy.wasi is set
-  ├─ provided = names of every WASI p1 function (read from a scratch linker)
-  └─ epoch ticker thread (5 ms)
+  └─ provided = names of every WASI p1 function (read from a scratch linker)
 
 sandbox.host_fn(module, name, f)             linker.func_wrap + provided.insert
 
@@ -49,7 +48,7 @@ run_async
   │   TCP/UDP/lookup off, max_random_size, max_io_size,
   │   resource table capacity = wasi.max_resources
   ├─ Store: limiter = Limiter(budget), set_fuel, set_hostcall_fuel
-  ├─ epoch callback: past deadline -> Interrupt, else Yield(1)
+  ├─ fuel_async_yield_interval(100k): guest code yields to Tokio
   ├─ tokio::time::timeout(timeout, instantiate_async + call_async)
   └─ classify:
        I32Exit                    -> Exited(code)
@@ -64,12 +63,14 @@ run_async
 
 ## Decisions
 
-**Async inside, sync API outside.** Fuel and epochs stop guest code only.
+**Async inside, sync API outside.** Fuel stops guest code only.
 A WASI call that waits (a `poll_oneoff` sleep, a blocking read) holds the
 thread until it returns, and Wasmtime's maintainers leave that to the
 embedder. Running WASI through `add_to_linker_async` makes those waits
-futures, so `tokio::time::timeout` can drop them. The epoch callback returns
-`Yield` so the timeout gets polled while guest code runs. The `hostile`
+futures, so `tokio::time::timeout` can drop them. Guest code yields every
+100k fuel units (`fuel_async_yield_interval`), so the timeout gets polled
+while guest code runs. The yield reuses the fuel check already compiled into
+the guest; epoch interruption would add a second check to every loop. The `hostile`
 guest `sleep-forever` checks this: a plain sync embedder is stuck for the
 full hour.
 

@@ -28,7 +28,8 @@ property.
    anything else at run time.
 2. **Runtime, enforced by Wasmtime and configured by `hostbound`:**
    - fuel, which counts guest instructions
-   - epoch interruption, for wall-clock time spent in guest code
+   - a wall-clock timeout for guest code: it yields to Tokio every 100k
+     fuel units, and `tokio::time::timeout` stops it at the deadline
    - `max_wasm_stack`
    - the `ResourceLimiter` hooks for memory and table growth and for
      instance, table and memory counts
@@ -51,7 +52,7 @@ property.
 
 | Threat | Mitigation | Enforced by | Covered by `hostile` |
 |---|---|---|---|
-| Infinite loop in guest code | Fuel, plus epoch deadline | Wasmtime (2) | `infinite-loop` |
+| Infinite loop in guest code | Fuel, plus the wall-clock timeout | Wasmtime (2) | `infinite-loop` |
 | Infinite loop in a start function (runs during instantiation) | Same, applied during instantiation too | Wasmtime (2) | `start-section-loop` |
 | Unbounded recursion | `max_wasm_stack` | Wasmtime (2) | `deep-recursion` |
 | Memory growth until host OOM | Byte budget through `ResourceLimiter` | hostbound (3) | `memory-grow-flood`, `huge-initial-memory` |
@@ -101,8 +102,8 @@ property.
   (cgroup, ulimit, Job Object). `compile` and `compile_component` still
   compile in-process.
 - **Bulk operations are uninterruptible (wasmtime#14047).** A
-  `memory.fill`, `memory.copy` or `memory.init` checks fuel and epochs only
-  once, after it completes (wasmtime#14213). Fuel is charged for it at one
+  `memory.fill`, `memory.copy` or `memory.init` checks fuel (and so yields
+  to the timeout) only once, after it completes (wasmtime#14213). Fuel is charged for it at one
   unit per byte by default, so fuel still bounds total bulk work, but a
   single operation runs to the end. The timeout can therefore overshoot by one operation, and the size
   of that operation is bounded by `memory_budget_bytes`. Measured with the
