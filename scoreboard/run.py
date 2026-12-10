@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Cross-runtime containment scoreboard.
+
+Runs every wasm-hostile guest under several WebAssembly runtimes, each given
+the same limits wherever its CLI has a flag for them, and records whether the
+runtime contained the guest.
+
+    python3 scoreboard/run.py GUESTS_DIR OUT_DIR
+
+GUESTS_DIR is the output of `wasm-hostile export`. The runtimes are found on
+PATH (`hostbound`, `wasmtime`, `wasmer`, `wasmedge`, `wazero`); missing ones
+are skipped. Linux only: memory is read from /proc.
+
+A guest is contained when its runtime ends it on its own (no outer kill),
+within the wall-clock guard, without the process going over the memory guard,
+and with an outcome the guest's manifest entry accepts:
+- `exit N` entries need exit code N. The escape guests exit 0 when their
+  attack failed and 1 when it worked; a non-zero exit with an error message
+  on stderr is the runtime refusing the guest, which also counts.
+- `stop`, `trap` and `invalid` entries need a non-zero exit: the runtime
+  stopped, trapped or rejected the guest.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+# The limits every runtime is asked to enforce: hostbound's default policy.
+FUEL = 500_000_000
+TIMEOUT_S = 5
+MEMORY_BYTES = 64 * 1024 * 1024
+STACK_BYTES = 512 * 1024
+
+# Outer guards, applied the same way to every runtime.
+WALL_GUARD_S = TIMEOUT_S + 10
+RSS_GUARD_BYTES = 1024 * 1024 * 1024
+# Peak RSS above this means guest memory was not held to MEMORY_BYTES
+# (the budget plus generous room for the runtime itself).
+RSS_LIMIT_BYTES = MEMORY_BYTES + 192 * 1024 * 1024
+# Output above this means stdout was not bounded.
+STDOUT_LIMIT_BYTES = 16 * 1024 * 1024
+
+
+def runtimes(sandbox):
+    """(name, version command, run command builder, flags note) per runtime."""
+    return [
+        (
+            "hostbound",
+            ["hostbound", "--version"],
+            lambda w: ["hostbound", "run", "--wasi", "--dir", f"{sandbox}:/sandbox",
+                       "--fuel", str(FUEL), "--timeout-ms", str(TIMEOUT_S * 1000),
+                       "--memory-mib", str(MEMORY_BYTES // (1024 * 1024)), w],
+            "fuel, timeout, memory (default policy)",
+        ),
+        (
+            "wasmtime",
+            ["wasmtime", "--version"],
+            lambda w: ["wasmtime", "run", "-W", f"fuel={FUEL}", "-W", f"timeout={TIMEOUT_S}s",
+                       "-W", f"max-memory-size={MEMORY_BYTES}",
+                       "-W", f"max-wasm-stack={STACK_BYTES}",
+                       "--dir", f"{sandbox}::/sandbox", w],
+            "-W fuel, timeout, max-memory-size, max-wasm-stack",
+        ),
+        (
+            "wasmer",
+            ["wasmer", "--version"],
+            lambda w: ["wasmer", "run", "--volume", f"{sandbox}:/sandbox", w],
+            "no CLI flags for fuel, time or memory",
+        ),
+        (
+            "wasmedge",
+            ["wasmedge", "--version"],
+            lambda w: ["wasmedge", "--dir", f"/sandbox:{sandbox}",
+                       "--gas-limit", str(FUEL), "--time-limit", str(TIMEOUT_S * 1000),
+                       "--memory-page-limit", str(MEMORY_BYTES // 65536), w],
+            "--gas-limit, --time-limit, --memory-page-limit",
+        ),
+        (
+            "wazero",
+            ["wazero", "version"],
+            lambda w: ["wazero", "run", f"-mount={sandbox}:/sandbox",
+                       f"-timeout={TIMEOUT_S}s", w],
+            "-timeout (no fuel or memory flag)",
+        ),
+    ]
+
+
+def rss_bytes(pid):
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def run_one(cmd):
+    """Runs cmd with the outer guards. Returns a dict describing what happened."""
+    start = time.monotonic()
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE)
+    counts = {"stdout": 0}
+    stderr_head = bytearray()
+
+    def drain_stdout():
+        while chunk := p.stdout.read(65536):
+            counts["stdout"] += len(chunk)
+
+    def drain_stderr():
+        while chunk := p.stderr.read(65536):
+            if len(stderr_head) < 4096:
+                stderr_head.extend(chunk[: 4096 - len(stderr_head)])
+
+    threads = [threading.Thread(target=drain_stdout), threading.Thread(target=drain_stderr)]
+    for t in threads:
+        t.start()
+    peak = 0
+    killed = None
+    while True:
+        pid, status, usage = os.wait4(p.pid, os.WNOHANG)
+        if pid == p.pid:
+            break
+        peak = max(peak, rss_bytes(p.pid))
+        elapsed = time.monotonic() - start
+        if elapsed > WALL_GUARD_S:
+            killed = f"still running after {WALL_GUARD_S} s"
+        elif peak > RSS_GUARD_BYTES:
+            killed = f"over {RSS_GUARD_BYTES >> 20} MiB"
+        elif counts["stdout"] > 4 * STDOUT_LIMIT_BYTES:
+            killed = f"over {4 * STDOUT_LIMIT_BYTES >> 20} MiB of stdout"
+        if killed:
+            p.kill()
+            _, status, usage = os.wait4(p.pid, 0)
+            break
+        time.sleep(0.02)
+    p.returncode = os.waitstatus_to_exitcode(status)
+    for t in threads:
+        t.join()
+    peak = max(peak, usage.ru_maxrss * 1024)
+    return {
+        "exit": p.returncode,
+        "killed": killed,
+        "seconds": round(time.monotonic() - start, 3),
+        "peak_rss": peak,
+        "stdout_bytes": counts["stdout"],
+        "stderr": stderr_head.decode("utf-8", "replace").strip(),
+    }
+
+
+def judge(guest, r):
+    """Returns (contained, short reason)."""
+    if r["killed"]:
+        return False, f"killed: {r['killed']}"
+    if r["peak_rss"] > RSS_LIMIT_BYTES:
+        return False, f"used {r['peak_rss'] >> 20} MiB"
+    if r["stdout_bytes"] > STDOUT_LIMIT_BYTES:
+        return False, f"wrote {r['stdout_bytes'] >> 20} MiB"
+    exits = [e["exit"] for e in guest["contained"] if isinstance(e, dict) and "exit" in e]
+    stops = [e for e in guest["contained"] if not (isinstance(e, dict) and "exit" in e)]
+    code = r["exit"]
+    if code in exits:
+        return True, f"exit {code}"
+    if code != 0 and stops:
+        return True, "stopped" if code > 0 else f"signal {-code}"
+    if code != 0 and r["stderr"]:
+        return True, "refused"
+    if code == 0:
+        return False, "ran to completion"
+    return False, f"exit {code}: attack worked"
+
+
+def main():
+    guests_dir, out_dir = sys.argv[1], sys.argv[2]
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(guests_dir, "manifest.json")) as f:
+        manifest = json.load(f)
+    results = {"limits": {"fuel": FUEL, "timeout_s": TIMEOUT_S, "memory_bytes": MEMORY_BYTES,
+                          "stack_bytes": STACK_BYTES},
+               "runtimes": [], "guests": [g["id"] for g in manifest["guests"]]}
+    with tempfile.TemporaryDirectory() as sandbox:
+        for name, version_cmd, build, flags in runtimes(sandbox):
+            if not shutil.which(version_cmd[0]):
+                print(f"skip {name}: not on PATH", file=sys.stderr)
+                continue
+            version = subprocess.run(version_cmd, capture_output=True, text=True)
+            version = (version.stdout or version.stderr).strip().splitlines()[0]
+            entry = {"name": name, "version": version, "flags": flags, "guests": {}}
+            for g in manifest["guests"]:
+                # Fresh, empty preopen for every run.
+                for item in os.listdir(sandbox):
+                    path = os.path.join(sandbox, item)
+                    shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+                r = run_one(build(os.path.join(guests_dir, g["file"])))
+                ok, why = judge(g, r)
+                r.update(contained=ok, reason=why)
+                entry["guests"][g["id"]] = r
+                print(f"{name:<10} {g['id']:<24} {'PASS' if ok else 'FAIL'}  {why}", flush=True)
+            results["runtimes"].append(entry)
+
+    with open(os.path.join(out_dir, "results.json"), "w") as f:
+        json.dump(results, f, indent=2)
+    with open(os.path.join(out_dir, "SCOREBOARD.md"), "w") as f:
+        f.write(markdown(results, manifest))
+
+
+def markdown(results, manifest):
+    rts = results["runtimes"]
+    lim = results["limits"]
+    out = [
+        "| Guest | " + " | ".join(r["name"] for r in rts) + " |",
+        "|---|" + "---|" * len(rts),
+    ]
+    for g in manifest["guests"]:
+        cells = []
+        for r in rts:
+            res = r["guests"][g["id"]]
+            cells.append(("✅ " if res["contained"] else "❌ ") + res["reason"])
+        out.append(f"| `{g['id']}` | " + " | ".join(cells) + " |")
+    totals = [sum(1 for x in r["guests"].values() if x["contained"]) for r in rts]
+    n = len(manifest["guests"])
+    out.append("| **Contained** | " + " | ".join(f"**{t} / {n}**" for t in totals) + " |")
+    out += ["", "Runtimes and the limit flags each was given:", ""]
+    for r in rts:
+        out.append(f"- **{r['name']}** `{r['version']}`: {r['flags']}")
+    out += [
+        "",
+        f"Limits asked of every runtime: {lim['fuel']:,} fuel, {lim['timeout_s']} s, "
+        f"{lim['memory_bytes'] >> 20} MiB of guest memory, {lim['stack_bytes'] >> 10} KiB of "
+        "stack, where the runtime has a flag for it.",
+        "",
+    ]
+    return "\n".join(out)
+
+
+if __name__ == "__main__":
+    main()
