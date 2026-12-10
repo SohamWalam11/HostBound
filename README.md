@@ -114,12 +114,15 @@ mean, p50, p95 and p99. Windows 11 laptop, p50 and p99 ranges over 6 runs:
 
 Linux, GitHub-hosted `ubuntu-latest` runner, ranges over 3 runs:
 
-| | Extism 1.41.0 | boxwren 0.2.5 | hostbound 0.1.1 |
+| | Extism 1.41.0 | boxwren 0.2.5 | hostbound 0.1.2 |
 |---|---|---|---|
-| Run a module already compiled, p50 | 149–158 µs | 66–124 µs | **16–18 µs** |
-| Run a module already compiled, p99 | 227–246 µs | 95–148 µs | **27–37 µs** |
-| Compile and run new bytes every call, p50 | 566–628 µs | n/a | 552–594 µs |
-| Compile and run new bytes every call, p99 | 0.88–1.17 ms | n/a | 0.66–0.74 ms |
+| Run a module already compiled, p50 | 149–167 µs | 66 µs | **16–17 µs** |
+| Run a module already compiled, p99 | 255–261 µs | 90–97 µs | **26–36 µs** |
+| Compile and run new bytes every call, p50 | 479–613 µs | n/a | 377–382 µs |
+| Compile and run new bytes every call, p99 | 0.85–1.07 ms | n/a | 420–440 µs |
+
+The Windows figures above were measured with 0.1.1, before the 0.1.2
+speed-ups.
 
 boxwren has no separate compile step. Its `execute` takes bytes and caches
 the compiled module, so its row 1 figure is its normal repeated-call cost.
@@ -161,8 +164,8 @@ What this shows:
    bytes your host functions keep for the guest (`SandboxState::charge`)
    draw from one quota. Wasmtime's `ResourceLimiter` cannot see host
    allocations, and `StoreLimits` caps each memory separately.
-3. **A timeout that also stops blocked WASI calls.** Fuel and epochs only
-   interrupt guest code. `hostbound` runs WASI asynchronously and drops a
+3. **A timeout that also stops blocked WASI calls.** Fuel only interrupts
+   guest code. `hostbound` runs WASI asynchronously and drops a
    waiting host call when the deadline passes.
 4. **Import checks before instantiation.** Every import must be granted by
    the policy *and* provided. All denials are reported with reasons, and no
@@ -253,6 +256,20 @@ imports as usual. Loading the artifact is the crate's single `unsafe` block
 (`src/isolated.rs`, with its justification). A program that does not call
 `compile_worker` is detected and refused, never trusted.
 
+Starting a process costs milliseconds per compile. `CompileWorker` keeps one
+worker alive and sends it modules in turn:
+
+```rust
+let workers = hostbound::CompileWorker::new(std::env::current_exe()?, 32);
+let module = sandbox.compile_isolated_with(&bytes, &workers, Duration::from_secs(5))?;
+```
+
+It replaces the worker after 32 compiles, after a missed deadline (the worker
+is killed) and after the worker exits. The trade-off: a module that exploits a
+Cranelift bug could change the code the worker produces for the modules after
+it. Keep `max_compiles` small, or use one `CompileWorker` per source of
+modules, when those sources don't trust each other.
+
 ## Guarantees and limits
 
 - **Compile time:** only one property. A module reaches `run` only through
@@ -290,7 +307,11 @@ How these numbers were taken:
   guest, which writes host state, so no work can be optimized away.
 - Linux figures come from `.github/workflows/bench.yml`, run by hand on a
   GitHub-hosted `ubuntu-latest` runner. That is a shared VM, so read them
-  as a second platform's shape, not as exact costs.
+  as a second platform's shape, not as exact costs. Its `baseline` input
+  benches another git ref in the same job first, so Criterion reports the
+  change between the two on one machine.
+
+Windows, hostbound 0.1.1:
 
 | Benchmark | Wasmtime | hostbound | Cost |
 |---|---|---|---|
@@ -308,23 +329,37 @@ process with hostbound:
 |---|---|---|---|
 | Compile the 10M-iteration module | 0.87 ms | 14.2 ms | +13 ms per compile (start the worker, send bytes, load the artifact) |
 
-The same benches on Linux (GitHub-hosted `ubuntu-latest`):
+The same benches on Linux (GitHub-hosted `ubuntu-latest`), hostbound 0.1.2.
+The Windows table above was measured with 0.1.1.
 
 | Benchmark | Wasmtime | hostbound | Cost |
 |---|---|---|---|
-| Instantiate and run an empty `_start` | 1.16 µs | 17.4 µs | +16 µs per run |
-| 10M-iteration loop | 3.66 ms | 11.70 ms | ~3.2x |
-| 100k host calls (with charge + release) | 0.35 ms | 0.65 ms | +2.9 ns per call |
-| Compile a small module | 0.38 ms | 0.72 ms | |
-| Instantiate and run a WASI 0.2 component (`echo.wasm`) | 77 µs | 96 µs | +19 µs per run |
-| `compile_isolated` vs `compile` (10M-iteration module) | 0.69 ms | 5.42 ms | +4.7 ms per compile |
+| Instantiate and run an empty `_start` | 1.02 µs | 13.0 µs | +12 µs per run, almost all of it async fiber stacks (below) |
+| 10M-iteration loop | 2.83 ms | 8.66 ms | ~3.1x, fuel checks in generated code |
+| 100k host calls (with charge + release) | 0.39 ms | 0.57 ms | +1.8 ns per call |
+| Compile a small module | 0.28 ms | 0.41 ms | instrumented code generation + import check |
+| Instantiate and run a WASI 0.2 component (`echo.wasm`) | 85 µs | 96 µs | +11 µs per run |
 
-Process start is cheaper on Linux, so the worker costs a third of what it
-costs on Windows. The fuel loop costs more there relative to the baseline.
+| Compile the 10M-iteration module | Time |
+|---|---|
+| `compile` (in process) | 0.39 ms |
+| `compile_isolated` (fresh worker process) | 5.39 ms |
+| `compile_isolated_with` (reused `CompileWorker`) | 0.44 ms |
+
+Where the 12 µs per run goes (`startup_breakdown` in the same bench): plain
+Wasmtime with a sync call takes 1.0 µs. The same call through
+`instantiate_async` and `call_async` takes 12.4 µs, because each run sets up
+fiber stacks. Fuel, the 2 MiB stack limit, the timeout and the WASI context
+add under 1 µs together.
+
+0.1.2 against 0.1.1, same runner, same job: the loop is 21% faster (no epoch
+checks), compiling 25% faster, host calls 15%, component runs 14% and
+startup 11%.
 
 Fuel is the largest cost on tight loops. It buys a deterministic CPU bound.
-The 17 µs per run matters only above tens of thousands of runs per second.
-The worker cost (5–13 ms) is paid once per module, not per run.
+The per-run cost matters only above tens of thousands of runs per second.
+A fresh compile worker costs 5–13 ms per module; a reused one costs about
+as much as compiling in process.
 
 ## Status
 

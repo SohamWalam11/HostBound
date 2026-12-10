@@ -6,6 +6,38 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
+## [0.1.2]
+
+Faster runs and compiles. Measured on a GitHub-hosted Linux runner against
+0.1.1 in the same job: tight loops 21% faster, compiling 25%, host calls 15%,
+component runs 14%, startup 11%.
+
+### Changed
+
+- Engines no longer use epoch interruption. Guest code yields to Tokio every
+  100k fuel units (`fuel_async_yield_interval`), and `tokio::time::timeout`
+  enforces the wall-clock limit at those yields. This removes the second
+  check from every loop and the epoch ticker thread. Timeout behavior is
+  unchanged: the existing tests (an infinite loop with unlimited fuel, bulk
+  operations, a sleeping component) pass.
+- Blocking `run` and `run_component` reuse one current-thread Tokio runtime
+  per thread instead of building one per call.
+- `GuestComponent` keeps the component pre-linked against WASI
+  (`CommandPre`), so `run_component` does not link it again.
+- `compile_component` now rejects a component that does not export
+  `wasi:cli/run`, instead of failing at run time.
+
+### Added
+
+- `CompileWorker` and `Sandbox::compile_isolated_with`: an opt-in compile
+  worker process kept alive across compiles (0.44 ms per compile on Linux,
+  against 5.39 ms for a fresh process). It is replaced after `max_compiles`,
+  a missed deadline, or an exit. See its docs for the trade-off when modules
+  come from sources that don't trust each other.
+- Benchmarks `compile_isolated/reused_worker` and `startup_breakdown`.
+- `bench.yml`: `baseline` (A/B against another ref in one job) and `filter`
+  inputs.
+
 ## [0.1.1]
 
 No library changes. Documentation and benchmarks only.
