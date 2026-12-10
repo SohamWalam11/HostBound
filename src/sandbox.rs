@@ -234,9 +234,21 @@ impl<T: Send + 'static> Sandbox<T> {
     pub(crate) fn block_on<F: std::future::Future>(&self, fut: F) -> Result<F::Output, Error> {
         use std::cell::OnceCell;
         use tokio::runtime::{Builder, Runtime};
+        // A plain `Runtime` dropped at thread exit waits for its blocking
+        // tasks, and a guest stopped mid-hostcall can leave one that never
+        // ends, so the thread (or the whole process, for the main thread)
+        // would hang. Shut down in the background instead.
+        struct Rt(Option<Runtime>);
+        impl Drop for Rt {
+            fn drop(&mut self) {
+                if let Some(rt) = self.0.take() {
+                    rt.shutdown_background();
+                }
+            }
+        }
         thread_local! {
-            static TIME: OnceCell<Runtime> = const { OnceCell::new() };
-            static TIME_IO: OnceCell<Runtime> = const { OnceCell::new() };
+            static TIME: OnceCell<Rt> = const { OnceCell::new() };
+            static TIME_IO: OnceCell<Rt> = const { OnceCell::new() };
         }
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::Setup(
@@ -256,10 +268,11 @@ impl<T: Send + 'static> Sandbox<T> {
                 if io {
                     b.enable_io();
                 }
-                let _ = cell.set(b.build().map_err(setup)?);
+                let _ = cell.set(Rt(Some(b.build().map_err(setup)?)));
             }
             let rt = cell
                 .get()
+                .and_then(|r| r.0.as_ref())
                 .ok_or_else(|| Error::Setup("runtime not initialized".into()))?;
             Ok(rt.block_on(fut))
         })
