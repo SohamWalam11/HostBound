@@ -6,6 +6,8 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
+## [0.1.3]
+
 ### Added
 
 - A `hostbound` command-line tool (`cli/`, not published to crates.io):
