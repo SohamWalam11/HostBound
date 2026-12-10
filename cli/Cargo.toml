@@ -11,6 +11,8 @@ publish = false
 [[bin]]
 name = "hostbound"
 path = "src/main.rs"
+# Same name as the library: documenting both collides on target/doc/hostbound.
+doc = false
 
 [dependencies]
 hostbound = { path = "..", features = ["serde"] }
