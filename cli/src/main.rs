@@ -6,11 +6,19 @@
 //! hostbound run app.wasm --policy policy.toml
 //! hostbound policy > policy.toml
 //! hostbound audit
+//! hostbound infer plugin.wasm > policy.toml
+//! hostbound diff plugin-1.0.wasm plugin-1.1.wasm
+//! hostbound mcp
 //! ```
 //!
 //! Exit codes for `run`: the guest's own exit code when it exits; 125 when a
 //! policy limit stopped it; 126 when it trapped; 2 when the module could not
 //! be loaded or the options are wrong.
+//!
+//! `diff` exits 1 when the newer module gains a sensitive capability
+//! (filesystem, network, environment, host functions).
+
+mod mcp;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +26,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use hostbound::{Error, Outcome, Policy, Preopen, RunReport, Sandbox};
+use hostbound::{Error, Outcome, Policy, Preopen, RunReport, Sandbox, infer};
 
 /// Exit code when a policy limit stopped the guest.
 const EXIT_VIOLATION: u8 = 125;
@@ -51,6 +59,32 @@ enum Command {
     },
     /// Print the default policy as TOML, as a starting point for `--policy`.
     Policy,
+    /// Print what a module imports and the least-privilege policy for it.
+    Infer {
+        /// The `.wasm` file: a core module or a component.
+        module: PathBuf,
+    },
+    /// Compare what two versions of a module import. Exits 1 when the newer
+    /// one gains a sensitive capability.
+    Diff {
+        /// The version you trust.
+        old: PathBuf,
+        /// The version to check.
+        new: PathBuf,
+        /// Exit 1 on any new import, not only sensitive ones.
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Serve the `run_wasm` and `inspect_wasm` tools over MCP (stdio).
+    Mcp {
+        /// Policy file (TOML): the ceiling for every run. Default: the strict
+        /// default policy with WASI stdio and no filesystem or network.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Deadline for compiling one module, in milliseconds.
+        #[arg(long, default_value_t = 30_000)]
+        compile_timeout_ms: u64,
+    },
 }
 
 #[derive(clap::Args)]
@@ -75,7 +109,7 @@ struct RunArgs {
     /// Enable WASI with stdio only. Implied by --dir, --env and guest args.
     #[arg(long)]
     wasi: bool,
-    /// Preopen a directory: HOST[:GUEST][:ro]. Repeatable.
+    /// Preopen a host directory, optionally read-only. Repeatable.
     #[arg(long = "dir", value_name = "HOST[:GUEST][:ro]")]
     dirs: Vec<String>,
     /// Environment variable for the guest: KEY=VALUE. Repeatable.
@@ -102,6 +136,12 @@ fn main() -> ExitCode {
         Command::Run(args) => run(args),
         Command::Audit { policy } => audit(policy.as_deref()),
         Command::Policy => print_policy(),
+        Command::Infer { module } => infer_policy(&module),
+        Command::Diff { old, new, strict } => diff(&old, &new, strict),
+        Command::Mcp {
+            policy,
+            compile_timeout_ms,
+        } => serve_mcp(policy.as_deref(), compile_timeout_ms),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -265,4 +305,73 @@ fn audit(policy: Option<&Path>) -> Result<u8, String> {
     let _ = std::fs::remove_dir_all(&dir);
     println!("{report}");
     Ok(if report.passed() { 0 } else { 1 })
+}
+
+fn read_capabilities(path: &Path) -> Result<infer::Capabilities, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    infer::capabilities(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn infer_policy(module: &Path) -> Result<u8, String> {
+    let caps = read_capabilities(module)?;
+    let kind = if caps.component {
+        "component"
+    } else {
+        "core module"
+    };
+    println!("# Least-privilege policy for {} ({kind}).", module.display());
+    if caps.requirements.is_empty() {
+        println!("# Imports: none.");
+    } else {
+        println!("# Imports:");
+        for r in &caps.requirements {
+            println!("#   {:<14} {}", r.capability.as_str(), r.import);
+        }
+    }
+    for note in caps.notes() {
+        println!("# NOTE: {note}");
+    }
+    println!();
+    let text = toml::to_string_pretty(&caps.policy()).map_err(|e| e.to_string())?;
+    print!("{text}");
+    Ok(0)
+}
+
+fn diff(old: &Path, new: &Path, strict: bool) -> Result<u8, String> {
+    let d = infer::diff(&read_capabilities(old)?, &read_capabilities(new)?);
+    for r in &d.added {
+        println!("+ {:<14} {}", r.capability.as_str(), r.import);
+    }
+    for r in &d.removed {
+        println!("- {:<14} {}", r.capability.as_str(), r.import);
+    }
+    if d.added.is_empty() && d.removed.is_empty() {
+        println!("no change in imports");
+    }
+    for c in &d.new_classes {
+        let tag = if c.is_sensitive() { " (sensitive)" } else { "" };
+        println!("new capability: {c}{tag}");
+    }
+    Ok(if d.escalates() || (strict && !d.added.is_empty()) {
+        1
+    } else {
+        0
+    })
+}
+
+fn serve_mcp(policy: Option<&Path>, compile_timeout_ms: u64) -> Result<u8, String> {
+    let ceiling = match policy {
+        Some(p) => load_policy(Some(p))?,
+        None => {
+            let mut p = Policy::default();
+            p.enable_wasi();
+            p
+        }
+    };
+    // Fail at startup, not on the first call, if the policy is invalid.
+    ceiling.validate().map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    let server = mcp::Server::new(ceiling, exe, Duration::from_millis(compile_timeout_ms));
+    server.serve().map_err(|e| format!("mcp: {e}"))?;
+    Ok(0)
 }

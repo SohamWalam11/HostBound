@@ -45,6 +45,7 @@ mod component;
 mod deterministic;
 mod error;
 pub mod hostile;
+pub mod infer;
 mod isolated;
 mod network;
 mod policy;

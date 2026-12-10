@@ -18,6 +18,7 @@ members = [".", "wasm-hostile", "cli"]
 wasm-hostile = { version = "0.1", path = "wasm-hostile", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
+wasmparser = { version = "0.263", default-features = false, features = ["std", "component-model"] }
 tokio = { version = "1.51", default-features = false, features = ["rt", "time", "net"] }
 wasmtime = { version = "51", default-features = false, features = ["async", "cranelift", "runtime", "std", "wat", "parallel-compilation"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p1", "p2"] }
