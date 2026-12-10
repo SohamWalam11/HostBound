@@ -57,7 +57,11 @@ impl RunResult {
     fn __repr__(&self) -> String {
         format!(
             "RunResult(status={:?}, exit_code={:?}, fuel_consumed={}, peak_memory_bytes={}, elapsed_ms={:.1})",
-            self.status, self.exit_code, self.fuel_consumed, self.peak_memory_bytes, self.elapsed_ms
+            self.status,
+            self.exit_code,
+            self.fuel_consumed,
+            self.peak_memory_bytes,
+            self.elapsed_ms
         )
     }
 }
@@ -206,7 +210,10 @@ fn inspect<'py>(py: Python<'py>, module: &Bound<'py, PyAny>) -> PyResult<Bound<'
     d.set_item("component", caps.component)?;
     d.set_item(
         "capabilities",
-        caps.classes().iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+        caps.classes()
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>(),
     )?;
     d.set_item(
         "imports",
