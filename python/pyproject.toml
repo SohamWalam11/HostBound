@@ -1,0 +1,28 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "hostbound"
+description = "Run untrusted WebAssembly with hard limits on fuel, time and memory. Python bindings for the hostbound Rust crate."
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+requires-python = ">=3.9"
+keywords = ["wasm", "webassembly", "sandbox", "ai-agents", "security"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Security",
+    "Topic :: Software Development :: Interpreters",
+]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/SohamWalam11/HostBound"
+Documentation = "https://github.com/SohamWalam11/HostBound/tree/main/python"
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.maturin]
+features = ["pyo3/abi3-py39"]
