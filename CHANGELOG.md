@@ -6,6 +6,19 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
+### Added
+
+- A `hostbound` command-line tool (`cli/`, not published to crates.io):
+  `hostbound run <module.wasm>`, `hostbound audit` and `hostbound policy`.
+  A container image is built from it at `ghcr.io/sohamwalam11/hostbound`.
+
+### Fixed
+
+- A program that made a blocking run could hang when its thread exited.
+  This happened after a guest was stopped during a host call: the thread's
+  runtime waited for the host call to finish. The runtime now shuts down
+  without waiting.
+
 ## [0.1.2]
 
 Faster runs and compiles. Measured on a GitHub-hosted Linux runner against

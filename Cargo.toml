@@ -9,10 +9,10 @@ repository = "https://github.com/SohamWalam11/HostBound"
 readme = "README.md"
 keywords = ["wasm", "sandbox", "wasmtime", "security", "plugin"]
 categories = ["wasm", "virtualization"]
-exclude = ["/.github", "/compare"]
+exclude = ["/.github", "/compare", "/cli", "/Dockerfile", "/.dockerignore"]
 
 [workspace]
-members = [".", "wasm-hostile"]
+members = [".", "wasm-hostile", "cli"]
 
 [dependencies]
 wasm-hostile = { version = "0.1", path = "wasm-hostile", default-features = false }
