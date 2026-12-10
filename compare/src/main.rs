@@ -254,12 +254,12 @@ fn timing(dir: &Path) -> anyhow::Result<()> {
     println!("                   {head}");
     println!("Extism 1.41.0      {ex}");
     println!("boxwren 0.2.5      {bx}");
-    println!("hostbound 0.1.2    {hb}");
+    println!("hostbound 0.1.3    {hb}");
     println!("== per call, module compiled once (us)");
     println!("                   {head}");
     println!("Extism 1.41.0      {ex_run}");
     println!("boxwren 0.2.5      (no compile-once API: execute takes bytes)");
-    println!("hostbound 0.1.2    {hb_run}");
+    println!("hostbound 0.1.3    {hb_run}");
     Ok(())
 }
 
@@ -506,7 +506,7 @@ fn main() -> anyhow::Result<()> {
     });
     println!("{bx}\n");
 
-    println!("== hostbound 0.1.2");
+    println!("== hostbound 0.1.3");
     let mut policy = Policy {
         timeout_ms: 1_000,
         ..Policy::default()
