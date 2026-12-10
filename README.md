@@ -1,5 +1,10 @@
 # hostbound
 
+[![crates.io](https://img.shields.io/crates/v/hostbound.svg)](https://crates.io/crates/hostbound)
+[![docs.rs](https://img.shields.io/docsrs/hostbound)](https://docs.rs/hostbound)
+[![CI](https://github.com/SohamWalam11/HostBound/actions/workflows/ci.yml/badge.svg)](https://github.com/SohamWalam11/HostBound/actions/workflows/ci.yml)
+[![license](https://img.shields.io/crates/l/hostbound.svg)](#license)
+
 Run untrusted WebAssembly on [Wasmtime] while keeping the guest's cost to
 the **host** bounded: CPU, wall-clock time, memory, handles, and the data it
 can make the host copy or allocate.
