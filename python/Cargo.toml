@@ -1,0 +1,25 @@
+[package]
+name = "hostbound-python"
+version = "0.1.3"
+edition = "2024"
+rust-version = "1.97"
+description = "Python bindings for hostbound: run untrusted WebAssembly with hard limits."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SohamWalam11/HostBound"
+publish = false
+
+# Its own workspace: built by maturin, and kept out of the main workspace so
+# `cargo test --workspace` does not need a Python to link against.
+[workspace]
+
+[lib]
+name = "hostbound"
+crate-type = ["cdylib"]
+# Same name as the Rust library.
+doc = false
+
+[dependencies]
+hostbound_core = { package = "hostbound", path = "..", features = ["serde"] }
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
+toml = "0.9"
+wat = "1"

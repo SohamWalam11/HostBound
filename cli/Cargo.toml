@@ -18,7 +18,10 @@ doc = false
 hostbound = { path = "..", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.9"
+serde_json = "1"
+base64 = "0.22"
+wat = "1"
 
 [dev-dependencies]
 tempfile = "3"
-wat = "1"
+serde_json = "1"

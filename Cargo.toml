@@ -9,15 +9,18 @@ repository = "https://github.com/SohamWalam11/HostBound"
 readme = "README.md"
 keywords = ["wasm", "sandbox", "wasmtime", "security", "plugin"]
 categories = ["wasm", "virtualization"]
-exclude = ["/.github", "/compare", "/cli", "/Dockerfile", "/.dockerignore"]
+exclude = ["/.github", "/compare", "/cli", "/python", "/scoreboard", "/Dockerfile", "/.dockerignore"]
 
 [workspace]
 members = [".", "wasm-hostile", "cli"]
+# Built by maturin with its own lockfile (see python/).
+exclude = ["python"]
 
 [dependencies]
 wasm-hostile = { version = "0.1", path = "wasm-hostile", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
+wasmparser = { version = "0.263", default-features = false, features = ["std", "component-model"] }
 tokio = { version = "1.51", default-features = false, features = ["rt", "time", "net"] }
 wasmtime = { version = "51", default-features = false, features = ["async", "cranelift", "runtime", "std", "wat", "parallel-compilation"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p1", "p2"] }

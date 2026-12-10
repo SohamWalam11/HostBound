@@ -1,0 +1,66 @@
+name: Scoreboard
+
+# Runs the 22 wasm-hostile guests under hostbound, Wasmtime, Wasmer,
+# WasmEdge and wazero with the same limits, and publishes which runtime
+# contained which guest (job summary and the `scoreboard` artifact).
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ["scoreboard/**", ".github/workflows/scoreboard.yml"]
+  schedule:
+    - cron: "0 6 1 * *" # monthly, to track new runtime releases
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  scoreboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build hostbound and export the guests
+        run: |
+          cargo build --release --locked -p hostbound-cli -p wasm-hostile
+          echo "$PWD/target/release" >> "$GITHUB_PATH"
+          target/release/wasm-hostile export guests
+
+      - name: Install Wasmtime
+        continue-on-error: true
+        run: |
+          curl -sSf https://wasmtime.dev/install.sh | bash
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+      - name: Install Wasmer
+        continue-on-error: true
+        run: |
+          curl -sSfL https://get.wasmer.io | sh
+          echo "$HOME/.wasmer/bin" >> "$GITHUB_PATH"
+      - name: Install WasmEdge
+        continue-on-error: true
+        run: |
+          curl -sSf https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install_v2.sh | bash
+          echo "$HOME/.wasmedge/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-go@v5
+        with: { go-version: stable, cache: false }
+      - name: Install wazero
+        continue-on-error: true
+        run: |
+          go install github.com/tetratelabs/wazero/cmd/wazero@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run the scoreboard
+        run: python3 scoreboard/run.py guests out
+      - name: Publish
+        if: always()
+        run: cat out/SCOREBOARD.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scoreboard
+          path: out/
