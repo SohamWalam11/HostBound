@@ -176,14 +176,11 @@ pub fn capabilities(bytes: &[u8]) -> Result<Capabilities, Error> {
 impl Capabilities {
     fn add_core_import(&mut self, module: &str, name: &str, ty: TypeRef) {
         let capability = match ty {
-            TypeRef::Func(_) if module == "wasi_snapshot_preview1" => {
-                classify_p1(name)
-            }
-            TypeRef::Func(_) if module == "wasi_unstable" => {
-                Capability::Unsupported
-            }
+            TypeRef::Func(_) if module == "wasi_snapshot_preview1" => classify_p1(name),
+            TypeRef::Func(_) if module == "wasi_unstable" => Capability::Unsupported,
             TypeRef::Func(_) => {
-                self.host_imports.insert((module.to_owned(), name.to_owned()));
+                self.host_imports
+                    .insert((module.to_owned(), name.to_owned()));
                 Capability::HostFunction
             }
             _ => Capability::Unsupported,
@@ -258,7 +255,8 @@ impl Capabilities {
             );
         }
         if classes.contains(&Capability::Env) {
-            notes.push("reads environment variables: add only the ones it needs to wasi.env".into());
+            notes
+                .push("reads environment variables: add only the ones it needs to wasi.env".into());
         }
         if !self.host_imports.is_empty() {
             notes.push(
@@ -313,7 +311,12 @@ pub fn diff(old: &Capabilities, new: &Capabilities) -> CapabilityDiff {
 
 fn classify_p1(name: &str) -> Capability {
     match name {
-        "fd_write" | "fd_read" | "fd_close" | "fd_fdstat_get" | "fd_seek" | "fd_tell"
+        "fd_write"
+        | "fd_read"
+        | "fd_close"
+        | "fd_fdstat_get"
+        | "fd_seek"
+        | "fd_tell"
         | "fd_fdstat_set_flags" => Capability::Stdio,
         "args_get" | "args_sizes_get" => Capability::Args,
         "environ_get" | "environ_sizes_get" => Capability::Env,

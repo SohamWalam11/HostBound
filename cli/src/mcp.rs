@@ -108,9 +108,9 @@ impl Server {
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
         // Tool failures are results with isError, so the model can read them.
-        Ok(outcome.unwrap_or_else(|msg| {
-            json!({ "content": [{ "type": "text", "text": msg }], "isError": true })
-        }))
+        Ok(outcome.unwrap_or_else(
+            |msg| json!({ "content": [{ "type": "text", "text": msg }], "isError": true }),
+        ))
     }
 
     /// The ceiling policy, lowered by the request's limits.
@@ -304,8 +304,16 @@ fn inspect_wasm(args: &Value) -> Result<Value, String> {
     let notes = caps.notes();
     let mut text = format!(
         "{} · capabilities: {}\n",
-        if caps.component { "component" } else { "core module" },
-        if classes.is_empty() { "none".to_owned() } else { classes.join(", ") },
+        if caps.component {
+            "component"
+        } else {
+            "core module"
+        },
+        if classes.is_empty() {
+            "none".to_owned()
+        } else {
+            classes.join(", ")
+        },
     );
     for n in &notes {
         text.push_str(&format!("note: {n}\n"));

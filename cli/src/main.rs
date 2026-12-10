@@ -319,7 +319,10 @@ fn infer_policy(module: &Path) -> Result<u8, String> {
     } else {
         "core module"
     };
-    println!("# Least-privilege policy for {} ({kind}).", module.display());
+    println!(
+        "# Least-privilege policy for {} ({kind}).",
+        module.display()
+    );
     if caps.requirements.is_empty() {
         println!("# Imports: none.");
     } else {

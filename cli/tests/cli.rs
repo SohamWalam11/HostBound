@@ -133,12 +133,25 @@ fn diff_flags_a_new_filesystem_import() {
     let old = module(&dir, "old.wasm", ECHO);
     let new_wat = ECHO.replacen("(memory", &format!("{PATH_OPEN}\n  (memory"), 1);
     let new = module(&dir, "new.wasm", &new_wat);
-    let out = hostbound().arg("diff").arg(&old).arg(&new).output().unwrap();
+    let out = hostbound()
+        .arg("diff")
+        .arg(&old)
+        .arg(&new)
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("+ filesystem"), "{text}");
-    assert!(text.contains("new capability: filesystem (sensitive)"), "{text}");
-    let same = hostbound().arg("diff").arg(&old).arg(&old).output().unwrap();
+    assert!(
+        text.contains("new capability: filesystem (sensitive)"),
+        "{text}"
+    );
+    let same = hostbound()
+        .arg("diff")
+        .arg(&old)
+        .arg(&old)
+        .output()
+        .unwrap();
     assert_eq!(same.status.code(), Some(0), "{same:?}");
 }
 
