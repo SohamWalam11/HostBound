@@ -6,6 +6,32 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
+## [0.1.4]
+
+Tools for running code you did not write: an MCP server and Python bindings
+for AI-agent sandboxes, least-privilege policy inference, and a containment
+scoreboard across runtimes.
+
+### Added
+
+- `hostbound::infer`: reads a module's or component's imports without
+  compiling it, classifies them (stdio, filesystem, network, host functions
+  and so on), and builds the smallest policy that admits it. `infer::diff`
+  compares two versions and reports new capabilities.
+- `hostbound infer <module>` prints that policy as TOML, with notes on what
+  still needs a decision. `hostbound diff <old> <new>` exits 1 when the new
+  version gains a sensitive capability.
+- `hostbound mcp`: a Model Context Protocol server with `run_wasm` and
+  `inspect_wasm` tools. Its policy is a ceiling: a request can lower limits
+  but not raise them or add grants. Modules compile in a worker process.
+- Python bindings (`pip install hostbound`): `run`, `inspect` and
+  `default_policy`. Wheels for Linux, macOS and Windows, built and tested in
+  CI and published to PyPI on release tags.
+- A containment scoreboard (`scoreboard/`, Scoreboard workflow) that runs the
+  22 hostile guests under hostbound, Wasmtime, Wasmer, WasmEdge and wazero
+  with the same limits.
+- The CLI accepts `.wat` text files as well as `.wasm`.
+
 ## [0.1.3]
 
 ### Added
