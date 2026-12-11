@@ -34,7 +34,13 @@ import time
 FUEL = 500_000_000
 TIMEOUT_S = 5
 MEMORY_BYTES = 64 * 1024 * 1024
-STACK_BYTES = 512 * 1024
+
+# The same flags `compare --cli` uses (see README, "runtime command-line tools").
+WASMTIME_BASIC = ["-W", f"fuel={FUEL}", "-W", f"timeout={TIMEOUT_S}s",
+                  "-W", f"max-memory-size={MEMORY_BYTES}", "-W", "trap-on-grow-failure=y"]
+WASMTIME_HOST = ["-W", "max-table-elements=10000", "-S", "max-resources=256",
+                 "-S", "hostcall-fuel=1048576", "-S", "max-random-size=65536",
+                 "-S", "max-io-size=65536"]
 
 # Outer guards, applied the same way to every runtime.
 WALL_GUARD_S = TIMEOUT_S + 10
@@ -60,11 +66,16 @@ def runtimes(sandbox):
         (
             "wasmtime",
             ["wasmtime", "--version"],
-            lambda w: ["wasmtime", "run", "-W", f"fuel={FUEL}", "-W", f"timeout={TIMEOUT_S}s",
-                       "-W", f"max-memory-size={MEMORY_BYTES}",
-                       "-W", f"max-wasm-stack={STACK_BYTES}",
+            lambda w: ["wasmtime", "run", *WASMTIME_BASIC, "--dir", f"{sandbox}::/sandbox", w],
+            "-W fuel, timeout, max-memory-size, trap-on-grow-failure",
+        ),
+        (
+            "wasmtime (all limits)",
+            ["wasmtime", "--version"],
+            lambda w: ["wasmtime", "run", *WASMTIME_BASIC, *WASMTIME_HOST,
                        "--dir", f"{sandbox}::/sandbox", w],
-            "-W fuel, timeout, max-memory-size, max-wasm-stack",
+            "the above plus -W max-table-elements and -S max-resources, hostcall-fuel, "
+            "max-random-size, max-io-size",
         ),
         (
             "wasmer",
@@ -76,9 +87,9 @@ def runtimes(sandbox):
             "wasmedge",
             ["wasmedge", "--version"],
             lambda w: ["wasmedge", "--dir", f"/sandbox:{sandbox}",
-                       "--gas-limit", str(FUEL), "--time-limit", str(TIMEOUT_S * 1000),
+                       "--enable-gas-measuring", "--gas-limit", str(FUEL), "--time-limit", str(TIMEOUT_S * 1000),
                        "--memory-page-limit", str(MEMORY_BYTES // 65536), w],
-            "--gas-limit, --time-limit, --memory-page-limit",
+            "--enable-gas-measuring --gas-limit, --time-limit, --memory-page-limit",
         ),
         (
             "wazero",
@@ -181,8 +192,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(guests_dir, "manifest.json")) as f:
         manifest = json.load(f)
-    results = {"limits": {"fuel": FUEL, "timeout_s": TIMEOUT_S, "memory_bytes": MEMORY_BYTES,
-                          "stack_bytes": STACK_BYTES},
+    results = {"limits": {"fuel": FUEL, "timeout_s": TIMEOUT_S, "memory_bytes": MEMORY_BYTES},
                "runtimes": [], "guests": [g["id"] for g in manifest["guests"]]}
     with tempfile.TemporaryDirectory() as sandbox:
         for name, version_cmd, build, flags in runtimes(sandbox):
@@ -232,8 +242,7 @@ def markdown(results, manifest):
     out += [
         "",
         f"Limits asked of every runtime: {lim['fuel']:,} fuel, {lim['timeout_s']} s, "
-        f"{lim['memory_bytes'] >> 20} MiB of guest memory, {lim['stack_bytes'] >> 10} KiB of "
-        "stack, where the runtime has a flag for it.",
+        f"{lim['memory_bytes'] >> 20} MiB of guest memory, where the runtime has a flag for it.",
         "",
     ]
     return "\n".join(out)
