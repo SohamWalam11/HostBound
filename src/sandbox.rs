@@ -48,6 +48,9 @@ pub struct Sandbox<T: Send + 'static = ()> {
     pub(crate) policy: Policy,
     /// `(module, name)` of every function the linker can supply.
     provided: BTreeSet<(String, String)>,
+    /// Called for every socket address a component uses (see
+    /// [`Sandbox::on_network`]).
+    network_hook: Option<crate::network::Hook>,
 }
 
 /// A module that passed size, validity and import checks for one sandbox.
@@ -216,7 +219,27 @@ impl<T: Send + 'static> Sandbox<T> {
             component_linker,
             policy,
             provided,
+            network_hook: None,
         })
+    }
+
+    /// Calls `hook` every time a WASI 0.2 component uses a socket address
+    /// (bind, listen, accept, connect, send, receive), with the allowlist's
+    /// decision. The address is
+    /// used only if the allowlist grants it *and* `hook` returns `true`, so
+    /// the hook can log every attempt and add its own limits.
+    /// [`NetworkGuard`](crate::NetworkGuard) is a ready-made hook with a
+    /// quota, a rate limit and a log.
+    ///
+    /// Has no effect unless the policy grants some network access
+    /// ([`WasiPolicy::network`](crate::WasiPolicy::network)): without grants,
+    /// sockets are disabled before any address is checked.
+    pub fn on_network(
+        &mut self,
+        hook: impl Fn(&crate::NetworkEvent) -> bool + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.network_hook = Some(std::sync::Arc::new(hook));
+        self
     }
 
     /// The policy this sandbox enforces.
@@ -556,9 +579,19 @@ impl<T: Send + 'static> Sandbox<T> {
                 b.allow_tcp(true)
                     .allow_udp(true)
                     .allow_ip_name_lookup(w.allow_name_lookup)
-                    .socket_addr_check(move |addr, use_| {
-                        let ok = crate::network::allowed(&grants, addr, use_);
-                        Box::pin(async move { ok })
+                    .socket_addr_check({
+                        let hook = self.network_hook.clone();
+                        move |addr, use_| {
+                            let granted = crate::network::allowed(&grants, addr, use_);
+                            let ok = match &hook {
+                                Some(h) => {
+                                    let event = crate::NetworkEvent::new(addr, use_, granted);
+                                    h(&event) && granted
+                                }
+                                None => granted,
+                            };
+                            Box::pin(async move { ok })
+                        }
                     });
             }
             b.args(&w.args)
