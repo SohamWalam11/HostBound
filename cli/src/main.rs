@@ -89,7 +89,7 @@ enum Command {
 
 #[derive(clap::Args)]
 struct RunArgs {
-    /// The `.wasm` file: a core module or a component (detected).
+    /// The `.wasm` file (core module or component, detected) or a `.wat` file.
     module: PathBuf,
     /// Arguments passed to the guest (after `--`). Enables WASI.
     #[arg(last = true)]
@@ -220,7 +220,7 @@ fn run(a: RunArgs) -> Result<u8, String> {
         }
     }
 
-    let bytes = std::fs::read(&a.module).map_err(|e| format!("{}: {e}", a.module.display()))?;
+    let bytes = read_module(&a.module)?;
     let stdin = if std::io::stdin().is_terminal() {
         Vec::new()
     } else {
@@ -307,8 +307,16 @@ fn audit(policy: Option<&Path>) -> Result<u8, String> {
     Ok(if report.passed() { 0 } else { 1 })
 }
 
-fn read_capabilities(path: &Path) -> Result<infer::Capabilities, String> {
+/// Reads a `.wasm` file, or a `.wat` text file and assembles it.
+fn read_module(path: &Path) -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    wat::parse_bytes(&bytes)
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn read_capabilities(path: &Path) -> Result<infer::Capabilities, String> {
+    let bytes = read_module(path)?;
     infer::capabilities(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 

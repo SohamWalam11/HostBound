@@ -159,6 +159,25 @@ What this shows:
   - pre-instantiation import checks
   - the embedding API
 
+### Scoreboard: five runtimes on Linux
+
+The [Scoreboard workflow](.github/workflows/scoreboard.yml) runs the same 22
+guests under each runtime's CLI on a GitHub-hosted Linux runner. It uses the
+same limit flags as above, with a 5 s timeout instead of 1 s, and adds wazero. Each runtime must first run a harmless control
+module, so a rejected flag cannot pass for containment. Full table and rules:
+[`scoreboard/RESULTS.md`](scoreboard/RESULTS.md).
+
+| Runtime (CLI) | Contained |
+|---|---|
+| hostbound 0.1.4 (default policy) | **22 / 22** |
+| Wasmtime 51.0.0, every host-side `-S`/`-W` limit | 21 / 22 |
+| Wasmtime 51.0.0, fuel, timeout and memory cap | 19 / 22 |
+| WasmEdge 0.17.1, gas, time and page limits | 16 / 22 |
+| wazero 1.12.0, `-timeout` | 15 / 22 |
+| Wasmer 7.6.0, no limit flags | 14 / 22 |
+
+The workflow runs monthly, so new runtime releases show up here.
+
 ## What it adds on top of Wasmtime
 
 1. **A validated `Policy` with strict defaults.** It sets every relevant
@@ -186,6 +205,97 @@ let report = hostbound::hostile::audit_with(Duration::from_secs(5), |guest| {
 });
 assert!(report.passed(), "{report}");
 ```
+
+## Command-line tool and container image
+
+The `hostbound` command runs a module under a policy without writing any Rust:
+
+```sh
+cargo install --git https://github.com/SohamWalam11/HostBound hostbound-cli
+# or: docker run --rm -i -v "$PWD:/work" ghcr.io/sohamwalam11/hostbound run app.wasm
+
+hostbound run app.wasm --wasi --dir ./data:/data -- arg1 < input.txt
+hostbound run app.wasm --policy policy.toml --fuel 10000000 --timeout-ms 500
+hostbound audit                      # the 22 hostile guests against a policy
+hostbound policy > policy.toml       # the default policy, to edit
+```
+
+`run` exits with the guest's own exit code. It exits 125 when a limit stopped
+the guest, 126 when the guest trapped, and 2 when the module was rejected.
+
+## Least-privilege policies: `infer` and `diff`
+
+`infer` reads a module's imports, runs nothing, and prints the smallest policy
+that admits it. It also lists what you still have to decide, such as which
+directory to preopen:
+
+```sh
+$ hostbound infer plugin.wasm
+# Least-privilege policy for plugin.wasm (core module).
+# Imports:
+#   stdio          wasi_snapshot_preview1::fd_write
+#   filesystem     wasi_snapshot_preview1::path_open
+# NOTE: uses the filesystem: add a [[wasi.preopens]] entry for each directory it may use
+fuel = 500000000
+...
+```
+
+`diff` compares two versions of a plugin. It exits 1 when the new one gains a
+sensitive capability (filesystem, network, environment variables or host
+functions), so a CI job can block an update that suddenly asks for more:
+
+```sh
+$ hostbound diff plugin-1.0.wasm plugin-1.1.wasm
++ network        wasi:sockets/tcp@0.2.0
+new capability: network (sensitive)
+```
+
+From Rust, use `hostbound::infer::capabilities` and `hostbound::infer::diff`.
+
+## Sandbox for AI agents (MCP)
+
+`hostbound mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server on stdio. An agent can use it to run code it wrote, compiled to
+WebAssembly, with hard limits. It has two tools:
+
+- `run_wasm` takes WAT text or base64 `.wasm` bytes, plus stdin and arguments.
+  It returns the exit code, stdout, stderr, fuel used and peak memory. A guest
+  that breaks a limit is stopped and reported.
+- `inspect_wasm` returns the capabilities and least-privilege policy of a
+  module, the same as `infer`.
+
+The server's policy is a ceiling. A request can lower fuel, the timeout and the
+memory budget, but it cannot raise them. It also cannot add a directory, a
+network grant or a host function. By default the guest gets stdio only.
+Modules are compiled in a separate worker process.
+
+```json
+{
+  "mcpServers": {
+    "hostbound": { "command": "hostbound", "args": ["mcp"] }
+  }
+}
+```
+
+With Docker, use `"command": "docker"` and
+`"args": ["run", "--rm", "-i", "ghcr.io/sohamwalam11/hostbound", "mcp"]`.
+Pass `--policy policy.toml` to set the ceiling.
+
+## Python
+
+```sh
+pip install hostbound
+```
+
+```python
+import hostbound
+
+r = hostbound.run(wasm_bytes_or_wat, stdin=b"input", fuel=50_000_000, timeout_ms=2_000)
+print(r.status, r.exit_code, r.stdout, r.fuel_consumed)
+hostbound.inspect(wasm_bytes_or_wat)["capabilities"]
+```
+
+The GIL is released while the guest runs. See [`python/`](python/README.md).
 
 ## Host functions
 

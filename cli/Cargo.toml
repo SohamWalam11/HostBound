@@ -1,6 +1,6 @@
 [package]
 name = "hostbound-cli"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 rust-version = "1.97"
 description = "Command-line front end for hostbound: run a Wasm module under a policy, or run the hostile-guest audit."

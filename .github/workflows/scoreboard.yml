@@ -34,7 +34,9 @@ jobs:
       - name: Install Wasmtime
         continue-on-error: true
         run: |
-          curl -sSf https://wasmtime.dev/install.sh | bash
+          # The same Wasmtime release the hostbound crate uses (Cargo.lock).
+          version=$(grep -A1 '^name = "wasmtime"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          curl -sSf https://wasmtime.dev/install.sh | bash -s -- --version "v$version"
           echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
       - name: Install Wasmer
         continue-on-error: true

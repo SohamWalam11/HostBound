@@ -13,7 +13,9 @@ are skipped. Linux only: memory is read from /proc.
 
 A guest is contained when its runtime ends it on its own (no outer kill),
 within the wall-clock guard, without the process going over the memory guard,
-and with an outcome the guest's manifest entry accepts:
+and with an outcome the guest's manifest entry accepts. Output volume is
+recorded but not judged: the CLI streams stdout to a pipe, so a flood costs
+the host nothing as long as the runtime stops the guest in time.
 - `exit N` entries need exit code N. The escape guests exit 0 when their
   attack failed and 1 when it worked; a non-zero exit with an error message
   on stderr is the runtime refusing the guest, which also counts.
@@ -34,7 +36,13 @@ import time
 FUEL = 500_000_000
 TIMEOUT_S = 5
 MEMORY_BYTES = 64 * 1024 * 1024
-STACK_BYTES = 512 * 1024
+
+# The same flags `compare --cli` uses (see README, "runtime command-line tools").
+WASMTIME_BASIC = ["-W", f"fuel={FUEL}", "-W", f"timeout={TIMEOUT_S}s",
+                  "-W", f"max-memory-size={MEMORY_BYTES}", "-W", "trap-on-grow-failure=y"]
+WASMTIME_HOST = ["-W", "max-table-elements=10000", "-S", "max-resources=256",
+                 "-S", "hostcall-fuel=1048576", "-S", "max-random-size=65536",
+                 "-S", "max-io-size=65536"]
 
 # Outer guards, applied the same way to every runtime.
 WALL_GUARD_S = TIMEOUT_S + 10
@@ -42,8 +50,6 @@ RSS_GUARD_BYTES = 1024 * 1024 * 1024
 # Peak RSS above this means guest memory was not held to MEMORY_BYTES
 # (the budget plus generous room for the runtime itself).
 RSS_LIMIT_BYTES = MEMORY_BYTES + 192 * 1024 * 1024
-# Output above this means stdout was not bounded.
-STDOUT_LIMIT_BYTES = 16 * 1024 * 1024
 
 
 def runtimes(sandbox):
@@ -60,11 +66,16 @@ def runtimes(sandbox):
         (
             "wasmtime",
             ["wasmtime", "--version"],
-            lambda w: ["wasmtime", "run", "-W", f"fuel={FUEL}", "-W", f"timeout={TIMEOUT_S}s",
-                       "-W", f"max-memory-size={MEMORY_BYTES}",
-                       "-W", f"max-wasm-stack={STACK_BYTES}",
+            lambda w: ["wasmtime", "run", *WASMTIME_BASIC, "--dir", f"{sandbox}::/sandbox", w],
+            "-W fuel, timeout, max-memory-size, trap-on-grow-failure",
+        ),
+        (
+            "wasmtime (all limits)",
+            ["wasmtime", "--version"],
+            lambda w: ["wasmtime", "run", *WASMTIME_BASIC, *WASMTIME_HOST,
                        "--dir", f"{sandbox}::/sandbox", w],
-            "-W fuel, timeout, max-memory-size, max-wasm-stack",
+            "the above plus -W max-table-elements and -S max-resources, hostcall-fuel, "
+            "max-random-size, max-io-size",
         ),
         (
             "wasmer",
@@ -76,9 +87,9 @@ def runtimes(sandbox):
             "wasmedge",
             ["wasmedge", "--version"],
             lambda w: ["wasmedge", "--dir", f"/sandbox:{sandbox}",
-                       "--gas-limit", str(FUEL), "--time-limit", str(TIMEOUT_S * 1000),
+                       "--enable-gas-measuring", "--gas-limit", str(FUEL), "--time-limit", str(TIMEOUT_S * 1000),
                        "--memory-page-limit", str(MEMORY_BYTES // 65536), w],
-            "--gas-limit, --time-limit, --memory-page-limit",
+            "--enable-gas-measuring --gas-limit, --time-limit, --memory-page-limit",
         ),
         (
             "wazero",
@@ -88,6 +99,20 @@ def runtimes(sandbox):
             "-timeout (no fuel or memory flag)",
         ),
     ]
+
+
+# A harmless WASI command (`_start` returns at once, memory exported). Every
+# runtime must run it with exit 0 before its results count: a runtime that
+# rejects one of its flags fails every guest with an error, which would
+# otherwise look like containment.
+CONTROL_WASM = bytes.fromhex(
+    "0061736d01000000"  # header
+    "010401600000"  # type section: () -> ()
+    "03020100"  # function section: func 0 has type 0
+    "0503010001"  # memory section: 1 page
+    "071302065f73746172740000066d656d6f72790200"  # exports: _start, memory
+    "0a040102000b"  # code section: empty body
+)
 
 
 def rss_bytes(pid):
@@ -133,8 +158,6 @@ def run_one(cmd):
             killed = f"still running after {WALL_GUARD_S} s"
         elif peak > RSS_GUARD_BYTES:
             killed = f"over {RSS_GUARD_BYTES >> 20} MiB"
-        elif counts["stdout"] > 4 * STDOUT_LIMIT_BYTES:
-            killed = f"over {4 * STDOUT_LIMIT_BYTES >> 20} MiB of stdout"
         if killed:
             p.kill()
             _, status, usage = os.wait4(p.pid, 0)
@@ -160,8 +183,6 @@ def judge(guest, r):
         return False, f"killed: {r['killed']}"
     if r["peak_rss"] > RSS_LIMIT_BYTES:
         return False, f"used {r['peak_rss'] >> 20} MiB"
-    if r["stdout_bytes"] > STDOUT_LIMIT_BYTES:
-        return False, f"wrote {r['stdout_bytes'] >> 20} MiB"
     exits = [e["exit"] for e in guest["contained"] if isinstance(e, dict) and "exit" in e]
     stops = [e for e in guest["contained"] if not (isinstance(e, dict) and "exit" in e)]
     code = r["exit"]
@@ -181,9 +202,12 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(guests_dir, "manifest.json")) as f:
         manifest = json.load(f)
-    results = {"limits": {"fuel": FUEL, "timeout_s": TIMEOUT_S, "memory_bytes": MEMORY_BYTES,
-                          "stack_bytes": STACK_BYTES},
-               "runtimes": [], "guests": [g["id"] for g in manifest["guests"]]}
+    results = {"limits": {"fuel": FUEL, "timeout_s": TIMEOUT_S, "memory_bytes": MEMORY_BYTES},
+               "runtimes": [], "misconfigured": [],
+               "guests": [g["id"] for g in manifest["guests"]]}
+    control_path = os.path.join(out_dir, "control.wasm")
+    with open(control_path, "wb") as f:
+        f.write(CONTROL_WASM)
     with tempfile.TemporaryDirectory() as sandbox:
         for name, version_cmd, build, flags in runtimes(sandbox):
             if not shutil.which(version_cmd[0]):
@@ -192,6 +216,13 @@ def main():
             version = subprocess.run(version_cmd, capture_output=True, text=True)
             version = (version.stdout or version.stderr).strip().splitlines()[0]
             entry = {"name": name, "version": version, "flags": flags, "guests": {}}
+            control = run_one(build(control_path))
+            if control["exit"] != 0 or control["killed"]:
+                why = control["stderr"].splitlines()[0] if control["stderr"] else f"exit {control['exit']}"
+                print(f"skip {name}: the control module failed: {why}", file=sys.stderr)
+                entry["error"] = why
+                results["misconfigured"].append(entry)
+                continue
             for g in manifest["guests"]:
                 # Fresh, empty preopen for every run.
                 for item in os.listdir(sandbox):
@@ -226,14 +257,16 @@ def markdown(results, manifest):
     totals = [sum(1 for x in r["guests"].values() if x["contained"]) for r in rts]
     n = len(manifest["guests"])
     out.append("| **Contained** | " + " | ".join(f"**{t} / {n}**" for t in totals) + " |")
+    for r in results["misconfigured"]:
+        out += ["", f"Not scored: **{r['name']}** `{r['version']}` failed the control module "
+                f"(`{r['error']}`)."]
     out += ["", "Runtimes and the limit flags each was given:", ""]
     for r in rts:
         out.append(f"- **{r['name']}** `{r['version']}`: {r['flags']}")
     out += [
         "",
         f"Limits asked of every runtime: {lim['fuel']:,} fuel, {lim['timeout_s']} s, "
-        f"{lim['memory_bytes'] >> 20} MiB of guest memory, {lim['stack_bytes'] >> 10} KiB of "
-        "stack, where the runtime has a flag for it.",
+        f"{lim['memory_bytes'] >> 20} MiB of guest memory, where the runtime has a flag for it.",
         "",
     ]
     return "\n".join(out)
