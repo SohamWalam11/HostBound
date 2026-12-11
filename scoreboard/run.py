@@ -101,6 +101,20 @@ def runtimes(sandbox):
     ]
 
 
+# A harmless WASI command (`_start` returns at once, memory exported). Every
+# runtime must run it with exit 0 before its results count: a runtime that
+# rejects one of its flags fails every guest with an error, which would
+# otherwise look like containment.
+CONTROL_WASM = bytes.fromhex(
+    "0061736d01000000"  # header
+    "010401600000"  # type section: () -> ()
+    "03020100"  # function section: func 0 has type 0
+    "0503010001"  # memory section: 1 page
+    "071302065f73746172740000066d656d6f72790200"  # exports: _start, memory
+    "0a040102000b"  # code section: empty body
+)
+
+
 def rss_bytes(pid):
     try:
         with open(f"/proc/{pid}/status") as f:
@@ -189,7 +203,11 @@ def main():
     with open(os.path.join(guests_dir, "manifest.json")) as f:
         manifest = json.load(f)
     results = {"limits": {"fuel": FUEL, "timeout_s": TIMEOUT_S, "memory_bytes": MEMORY_BYTES},
-               "runtimes": [], "guests": [g["id"] for g in manifest["guests"]]}
+               "runtimes": [], "misconfigured": [],
+               "guests": [g["id"] for g in manifest["guests"]]}
+    control_path = os.path.join(out_dir, "control.wasm")
+    with open(control_path, "wb") as f:
+        f.write(CONTROL_WASM)
     with tempfile.TemporaryDirectory() as sandbox:
         for name, version_cmd, build, flags in runtimes(sandbox):
             if not shutil.which(version_cmd[0]):
@@ -198,6 +216,13 @@ def main():
             version = subprocess.run(version_cmd, capture_output=True, text=True)
             version = (version.stdout or version.stderr).strip().splitlines()[0]
             entry = {"name": name, "version": version, "flags": flags, "guests": {}}
+            control = run_one(build(control_path))
+            if control["exit"] != 0 or control["killed"]:
+                why = control["stderr"].splitlines()[0] if control["stderr"] else f"exit {control['exit']}"
+                print(f"skip {name}: the control module failed: {why}", file=sys.stderr)
+                entry["error"] = why
+                results["misconfigured"].append(entry)
+                continue
             for g in manifest["guests"]:
                 # Fresh, empty preopen for every run.
                 for item in os.listdir(sandbox):
@@ -232,6 +257,9 @@ def markdown(results, manifest):
     totals = [sum(1 for x in r["guests"].values() if x["contained"]) for r in rts]
     n = len(manifest["guests"])
     out.append("| **Contained** | " + " | ".join(f"**{t} / {n}**" for t in totals) + " |")
+    for r in results["misconfigured"]:
+        out += ["", f"Not scored: **{r['name']}** `{r['version']}` failed the control module "
+                f"(`{r['error']}`)."]
     out += ["", "Runtimes and the limit flags each was given:", ""]
     for r in rts:
         out.append(f"- **{r['name']}** `{r['version']}`: {r['flags']}")
