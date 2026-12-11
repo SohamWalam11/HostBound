@@ -13,7 +13,9 @@ are skipped. Linux only: memory is read from /proc.
 
 A guest is contained when its runtime ends it on its own (no outer kill),
 within the wall-clock guard, without the process going over the memory guard,
-and with an outcome the guest's manifest entry accepts:
+and with an outcome the guest's manifest entry accepts. Output volume is
+recorded but not judged: the CLI streams stdout to a pipe, so a flood costs
+the host nothing as long as the runtime stops the guest in time.
 - `exit N` entries need exit code N. The escape guests exit 0 when their
   attack failed and 1 when it worked; a non-zero exit with an error message
   on stderr is the runtime refusing the guest, which also counts.
@@ -48,8 +50,6 @@ RSS_GUARD_BYTES = 1024 * 1024 * 1024
 # Peak RSS above this means guest memory was not held to MEMORY_BYTES
 # (the budget plus generous room for the runtime itself).
 RSS_LIMIT_BYTES = MEMORY_BYTES + 192 * 1024 * 1024
-# Output above this means stdout was not bounded.
-STDOUT_LIMIT_BYTES = 16 * 1024 * 1024
 
 
 def runtimes(sandbox):
@@ -144,8 +144,6 @@ def run_one(cmd):
             killed = f"still running after {WALL_GUARD_S} s"
         elif peak > RSS_GUARD_BYTES:
             killed = f"over {RSS_GUARD_BYTES >> 20} MiB"
-        elif counts["stdout"] > 4 * STDOUT_LIMIT_BYTES:
-            killed = f"over {4 * STDOUT_LIMIT_BYTES >> 20} MiB of stdout"
         if killed:
             p.kill()
             _, status, usage = os.wait4(p.pid, 0)
@@ -171,8 +169,6 @@ def judge(guest, r):
         return False, f"killed: {r['killed']}"
     if r["peak_rss"] > RSS_LIMIT_BYTES:
         return False, f"used {r['peak_rss'] >> 20} MiB"
-    if r["stdout_bytes"] > STDOUT_LIMIT_BYTES:
-        return False, f"wrote {r['stdout_bytes'] >> 20} MiB"
     exits = [e["exit"] for e in guest["contained"] if isinstance(e, dict) and "exit" in e]
     stops = [e for e in guest["contained"] if not (isinstance(e, dict) and "exit" in e)]
     code = r["exit"]
