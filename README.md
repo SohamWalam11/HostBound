@@ -340,6 +340,30 @@ must match one. A guest may bind an ephemeral port, which is what `connect`
 does implicitly. Listening or binding a fixed port needs that local address
 granted. Custom host functions are not available to components yet.
 
+### Network quotas and a connection log
+
+`Sandbox::on_network` sees every socket use: bind, listen, accept, connect,
+send and receive, with the allowlist's decision. An address is used only if
+the allowlist grants it *and* the hook agrees. `NetworkGuard` is a ready-made
+hook that logs every use and caps the granted connects, accepts, sends and
+receives, in total and per second:
+
+```rust
+let guard = Arc::new(NetworkGuard::new().max_uses(100).per_second(10));
+let g = guard.clone();
+sandbox.on_network(move |event| g.check(event));
+// after runs:
+for e in guard.events() {
+    println!("{} {} granted={}", e.kind.as_str(), e.addr, e.granted);
+}
+```
+
+On the command line:
+
+```sh
+hostbound run app.wasm --net 10.0.0.5:443 --net-max-uses 20 --net-per-second 5 --net-log
+```
+
 ## Reproducible runs
 
 `Policy::deterministic_seed = Some(seed)` replaces WASI's clocks and random
@@ -350,6 +374,58 @@ numbers with virtual, seeded ones:
 
 With fuel, the same guest, input and seed give byte-identical output on every
 run and every machine. Don't use it for guests that need real secrets.
+
+### Record and replay
+
+`hostbound run --record trace.json` runs in deterministic mode and writes a
+trace with these parts:
+- the seed, policy, entry point and stdin;
+- a digest of each preopened directory;
+- the result: outcome, output digests and fuel used.
+
+Every host call result is then a function of the trace and the preopened
+files. `hostbound replay trace.json app.wasm` repeats the run and checks it
+matches exactly, down to the fuel used. It warns if the preopened files have
+changed. A user can send you a trace of a plugin crash, and you can replay it.
+
+```sh
+hostbound run plugin.wasm --record crash.json < input.txt   # on the user's machine
+hostbound replay crash.json plugin.wasm                      # on yours: exits 1 if it diverges
+```
+
+## Signed run receipts
+
+With the `receipts` feature, `hostbound::receipt` signs what a run did with
+Ed25519. A receipt holds digests of the module, policy, stdin, stdout and
+stderr, plus the outcome, fuel used and peak memory. A plugin marketplace can
+bill on fuel with it, and anyone with the public key can check the numbers:
+
+```sh
+hostbound keygen signing.key                 # prints the public key
+hostbound run plugin.wasm --receipt r.json --key signing.key
+hostbound verify r.json --public-key <hex> --module plugin.wasm
+```
+
+A receipt proves who vouches for the numbers, not that the run was honest.
+Trust it as much as you trust whoever holds the key.
+
+## GitHub Action
+
+Block a plugin update that asks for new capabilities, or audit a policy, in CI:
+
+```yaml
+- uses: SohamWalam11/HostBound@v0.1.5
+  with:
+    command: diff                # or infer, audit, run
+    baseline: plugins/old.wasm
+    module: plugins/new.wasm
+```
+
+`diff` fails the job when the new version gains a sensitive capability
+(filesystem, network, environment variables or host functions). Pass
+`args: --strict` to fail on any new import. The action downloads a prebuilt
+`hostbound` binary from the release, and the output appears in the job
+summary.
 
 ## Compiling untrusted modules
 

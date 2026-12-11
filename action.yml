@@ -1,0 +1,92 @@
+name: hostbound
+description: Audit, inspect, diff or run untrusted WebAssembly in CI, with hard limits on fuel, time and memory.
+author: SohamWalam11
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  command:
+    description: >-
+      What to run: `diff` (fail when a module gains a sensitive capability),
+      `infer` (print the least-privilege policy), `audit` (the 22 hostile
+      guests against a policy) or `run` (run a module under a policy).
+    required: true
+  module:
+    description: The module for `infer` and `run`, or the new version for `diff`.
+    required: false
+  baseline:
+    description: The trusted old version for `diff`.
+    required: false
+  policy:
+    description: Policy file (TOML) for `audit` and `run`.
+    required: false
+  args:
+    description: Extra arguments, appended as is (for example `--strict` for `diff`, or `--fuel 1000000` for `run`).
+    required: false
+    default: ""
+  version:
+    description: >-
+      hostbound release to use, such as `v0.1.5`, or `latest`. `source` builds
+      the action's own checkout (slow; for testing the action itself).
+    required: false
+    default: latest
+
+outputs:
+  exit-code:
+    description: The command's exit code.
+    value: ${{ steps.run.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install hostbound
+      shell: bash
+      env:
+        HOSTBOUND_VERSION: ${{ inputs.version }}
+        GH_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/install-cli.sh"
+
+    - name: Run hostbound ${{ inputs.command }}
+      id: run
+      shell: bash
+      env:
+        CMD: ${{ inputs.command }}
+        MODULE: ${{ inputs.module }}
+        BASELINE: ${{ inputs.baseline }}
+        POLICY: ${{ inputs.policy }}
+        EXTRA: ${{ inputs.args }}
+      run: |
+        set +e
+        args=()
+        case "$CMD" in
+          diff)
+            [[ -n "$BASELINE" && -n "$MODULE" ]] || { echo "::error::diff needs baseline and module"; exit 2; }
+            args=(diff "$BASELINE" "$MODULE") ;;
+          infer)
+            [[ -n "$MODULE" ]] || { echo "::error::infer needs module"; exit 2; }
+            args=(infer "$MODULE") ;;
+          audit)
+            args=(audit)
+            [[ -n "$POLICY" ]] && args+=(--policy "$POLICY") ;;
+          run)
+            [[ -n "$MODULE" ]] || { echo "::error::run needs module"; exit 2; }
+            args=(run)
+            [[ -n "$POLICY" ]] && args+=(--policy "$POLICY")
+            args+=("$MODULE") ;;
+          *)
+            echo "::error::unknown command '$CMD' (use diff, infer, audit or run)"; exit 2 ;;
+        esac
+        # shellcheck disable=SC2206 # EXTRA is split on purpose
+        extra=($EXTRA)
+        out=$(hostbound "${args[@]}" "${extra[@]}" < /dev/null 2>&1)
+        code=$?
+        echo "$out"
+        {
+          echo "### hostbound $CMD"
+          echo '```'
+          echo "$out"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        exit $code

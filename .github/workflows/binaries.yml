@@ -1,0 +1,65 @@
+name: Binaries
+
+# Builds the `hostbound` CLI for Linux, macOS and Windows and attaches the
+# archives to the GitHub release for the tag. The GitHub Action
+# (action.yml) downloads these, so it does not have to compile.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to attach binaries to (for example v0.1.5)
+        required: true
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.TAG }}" }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --locked -p hostbound-cli --target ${{ matrix.target }}
+      - name: Package
+        id: pkg
+        run: |
+          dir=target/${{ matrix.target }}/release
+          name=hostbound-${{ matrix.target }}
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            7z a "$name.zip" "./$dir/hostbound.exe" > /dev/null
+            echo "file=$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            tar -czf "$name.tar.gz" -C "$dir" hostbound
+            echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Smoke test
+        run: |
+          bin=target/${{ matrix.target }}/release/hostbound
+          "$bin" --version
+          "$bin" audit
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Create the release if the tag has none yet; ignore "already exists".
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "hostbound ${TAG#v}" --notes "See CHANGELOG.md." || true
+          gh release upload "$TAG" "${{ steps.pkg.outputs.file }}" --clobber
