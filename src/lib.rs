@@ -46,11 +46,11 @@ mod deterministic;
 mod error;
 pub mod hostile;
 pub mod infer;
-#[cfg(feature = "receipts")]
-pub mod receipt;
 mod isolated;
 mod network;
 mod policy;
+#[cfg(feature = "receipts")]
+pub mod receipt;
 mod sandbox;
 
 pub use budget::HostBudget;

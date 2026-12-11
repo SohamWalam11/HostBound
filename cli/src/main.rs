@@ -19,13 +19,16 @@
 //! (filesystem, network, environment, host functions).
 
 mod mcp;
+mod trace;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use hostbound::receipt::{Receipt, ReceiptSigner};
 use hostbound::{Error, Outcome, Policy, Preopen, RunReport, Sandbox, infer};
 
 /// Exit code when a policy limit stopped the guest.
@@ -49,7 +52,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run a core module (WASI preview 1) or a WASI 0.2 component.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// Run the 22 hostile guests against a policy and print the report.
     Audit {
         /// Policy file (TOML). Default: the strict default policy with WASI
@@ -74,6 +77,33 @@ enum Command {
         /// Exit 1 on any new import, not only sensitive ones.
         #[arg(long)]
         strict: bool,
+    },
+    /// Repeat a run recorded with `run --record` and check that it behaves
+    /// the same. Exits 0 when identical, 1 when it diverged.
+    Replay {
+        /// The trace file.
+        trace: PathBuf,
+        /// The module the trace was recorded with.
+        module: PathBuf,
+        /// Compile in this process instead of a worker process.
+        #[arg(long)]
+        no_isolate: bool,
+    },
+    /// Create a secret key for signing receipts and print its public key.
+    Keygen {
+        /// Where to write the secret key. Refuses to overwrite.
+        out: PathBuf,
+    },
+    /// Check a receipt's signature. Exits 0 when valid, 1 when not.
+    Verify {
+        /// The receipt file (JSON).
+        receipt: PathBuf,
+        /// Only accept receipts signed by this public key (hex).
+        #[arg(long, value_name = "HEX")]
+        public_key: Option<String>,
+        /// Also check that the receipt is for this module.
+        #[arg(long, value_name = "FILE")]
+        module: Option<PathBuf>,
     },
     /// Serve the `run_wasm` and `inspect_wasm` tools over MCP (stdio).
     Mcp {
@@ -125,6 +155,30 @@ struct RunArgs {
     /// Deadline for compiling, in milliseconds.
     #[arg(long, default_value_t = 30_000)]
     compile_timeout_ms: u64,
+    /// Let a component use this network destination: ADDR, ADDR:PORT,
+    /// CIDR or [IPv6]:PORT. Repeatable. Enables WASI.
+    #[arg(long = "net", value_name = "DEST")]
+    nets: Vec<String>,
+    /// At most N granted connects, accepts, sends and receives in total.
+    #[arg(long, value_name = "N")]
+    net_max_uses: Option<u64>,
+    /// At most N granted connects, accepts, sends and receives per second.
+    #[arg(long, value_name = "N")]
+    net_per_second: Option<u32>,
+    /// Print every socket use, granted or not, to stderr after the run.
+    #[arg(long)]
+    net_log: bool,
+    /// Write a trace that `hostbound replay` can repeat exactly. Turns on
+    /// deterministic clocks and randomness (with a random seed unless the
+    /// policy sets one).
+    #[arg(long, value_name = "FILE")]
+    record: Option<PathBuf>,
+    /// Write a signed receipt for this run (needs --key).
+    #[arg(long, value_name = "FILE", requires = "key")]
+    receipt: Option<PathBuf>,
+    /// Secret key file from `hostbound keygen`, for --receipt.
+    #[arg(long, value_name = "FILE")]
+    key: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -133,11 +187,22 @@ fn main() -> ExitCode {
 
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Run(args) => run(args),
+        Command::Run(args) => run(*args),
         Command::Audit { policy } => audit(policy.as_deref()),
         Command::Policy => print_policy(),
         Command::Infer { module } => infer_policy(&module),
         Command::Diff { old, new, strict } => diff(&old, &new, strict),
+        Command::Replay {
+            trace,
+            module,
+            no_isolate,
+        } => replay(&trace, &module, no_isolate),
+        Command::Keygen { out } => keygen(&out),
+        Command::Verify {
+            receipt,
+            public_key,
+            module,
+        } => verify(&receipt, public_key.as_deref(), module.as_deref()),
         Command::Mcp {
             policy,
             compile_timeout_ms,
@@ -198,7 +263,12 @@ fn run(a: RunArgs) -> Result<u8, String> {
     if let Some(m) = a.memory_mib {
         policy.memory_budget_bytes = m.saturating_mul(1024 * 1024);
     }
-    if a.wasi || !a.dirs.is_empty() || !a.envs.is_empty() || !a.args.is_empty() {
+    if a.wasi
+        || !a.dirs.is_empty()
+        || !a.envs.is_empty()
+        || !a.args.is_empty()
+        || !a.nets.is_empty()
+    {
         let name = a
             .module
             .file_name()
@@ -218,6 +288,10 @@ fn run(a: RunArgs) -> Result<u8, String> {
         for d in &a.dirs {
             wasi.preopens.push(preopen(d)?);
         }
+        wasi.network.extend(a.nets.iter().cloned());
+    }
+    if a.record.is_some() && policy.deterministic_seed.is_none() {
+        policy.deterministic_seed = Some(trace::random_seed());
     }
 
     let bytes = read_module(&a.module)?;
@@ -231,23 +305,190 @@ fn run(a: RunArgs) -> Result<u8, String> {
         v
     };
 
-    let sandbox: Sandbox = Sandbox::new(policy).map_err(|e| e.to_string())?;
-    let compile_timeout = Duration::from_millis(a.compile_timeout_ms);
-    let report = if is_component(&bytes) {
-        let c = sandbox.compile_component(&bytes).map_err(load_error)?;
-        sandbox.run_component(&c, &stdin, ())
+    let guard = (a.net_log || a.net_max_uses.is_some() || a.net_per_second.is_some()).then(|| {
+        let mut g = hostbound::NetworkGuard::new();
+        if let Some(n) = a.net_max_uses {
+            g = g.max_uses(n);
+        }
+        if let Some(n) = a.net_per_second {
+            g = g.per_second(n);
+        }
+        Arc::new(g)
+    });
+    // Read the key before running, so a bad key fails fast.
+    let signer = match &a.key {
+        Some(path) => Some(read_signer(path)?),
+        None => None,
+    };
+
+    let isolate = (!a.no_isolate).then_some(Duration::from_millis(a.compile_timeout_ms));
+    let report = execute(&policy, &bytes, &a.entry, &stdin, isolate, guard.clone())?;
+    let code = finish(&report);
+
+    if let Some(g) = guard.filter(|_| a.net_log) {
+        for e in g.events() {
+            let verdict = if e.granted { "granted" } else { "denied" };
+            eprintln!("hostbound: net {} {} {verdict}", e.kind.as_str(), e.addr);
+        }
+        if g.dropped_events() > 0 {
+            eprintln!(
+                "hostbound: net log full, {} more events",
+                g.dropped_events()
+            );
+        }
+    }
+    if let Some(path) = &a.record {
+        trace::record(path, &bytes, &policy, &a.entry, &stdin, &report)?;
+        eprintln!("hostbound: trace written to {}", path.display());
+    }
+    if let (Some(path), Some(signer)) = (&a.receipt, &signer) {
+        let receipt = signer
+            .sign(&bytes, &policy, &stdin, &report)
+            .map_err(|e| e.to_string())?;
+        let json = receipt.to_json().map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!("hostbound: receipt written to {}", path.display());
+    }
+    Ok(code)
+}
+
+/// Compiles and runs one module or component. `isolate` is the compile
+/// deadline for a worker process, or `None` to compile in this process.
+fn execute(
+    policy: &Policy,
+    bytes: &[u8],
+    entry: &str,
+    stdin: &[u8],
+    isolate: Option<Duration>,
+    guard: Option<Arc<hostbound::NetworkGuard>>,
+) -> Result<RunReport<()>, String> {
+    let mut sandbox: Sandbox = Sandbox::new(policy.clone()).map_err(|e| e.to_string())?;
+    if let Some(g) = guard {
+        sandbox.on_network(move |e| g.check(e));
+    }
+    if is_component(bytes) {
+        let c = sandbox.compile_component(bytes).map_err(load_error)?;
+        sandbox.run_component(&c, stdin, ())
     } else {
-        let m = if a.no_isolate {
-            sandbox.compile(&bytes)
-        } else {
-            let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
-            sandbox.compile_isolated(&bytes, &exe, compile_timeout)
+        let m = match isolate {
+            None => sandbox.compile(bytes),
+            Some(deadline) => {
+                let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+                sandbox.compile_isolated(bytes, &exe, deadline)
+            }
         }
         .map_err(load_error)?;
-        sandbox.run(&m, &a.entry, &stdin, ())
+        sandbox.run(&m, entry, stdin, ())
     }
-    .map_err(|e| e.to_string())?;
-    Ok(finish(&report))
+    .map_err(|e| e.to_string())
+}
+
+fn replay(trace_path: &Path, module: &Path, no_isolate: bool) -> Result<u8, String> {
+    let (trace, stdin) = trace::load(trace_path)?;
+    let bytes = read_module(module)?;
+    if hostbound::receipt::sha256(&bytes) != trace.module_sha256 {
+        return Err(format!(
+            "{} is not the module this trace was recorded with",
+            module.display()
+        ));
+    }
+    if trace.hostbound != env!("CARGO_PKG_VERSION") {
+        eprintln!(
+            "hostbound: note: recorded with hostbound {}, replaying with {}",
+            trace.hostbound,
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    for (then, now) in trace
+        .preopens
+        .iter()
+        .zip(trace::preopen_digests(&trace.policy))
+    {
+        if then.sha256.is_none() || now.sha256.is_none() {
+            eprintln!(
+                "hostbound: note: {} is too large to compare",
+                then.guest_path
+            );
+        } else if *then != now {
+            eprintln!(
+                "hostbound: warning: the files in {} differ from the recording",
+                then.guest_path
+            );
+        }
+    }
+    let isolate = (!no_isolate).then_some(Duration::from_secs(30));
+    let report = execute(&trace.policy, &bytes, &trace.entry, &stdin, isolate, None)?;
+    finish(&report);
+    let diffs = trace.result.differences(&trace::TraceResult::of(&report));
+    if diffs.is_empty() {
+        eprintln!("hostbound: replay identical to the recording");
+        Ok(0)
+    } else {
+        for d in &diffs {
+            eprintln!("hostbound: replay differs: {d}");
+        }
+        Ok(1)
+    }
+}
+
+fn read_signer(path: &Path) -> Result<ReceiptSigner, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    ReceiptSigner::from_secret_hex(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn keygen(out: &Path) -> Result<u8, String> {
+    let signer = ReceiptSigner::generate().map_err(|e| e.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
+        .open(out)
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    writeln!(file, "{}", signer.secret_hex()).map_err(|e| format!("{}: {e}", out.display()))?;
+    println!("{}", signer.public_key_hex());
+    eprintln!(
+        "hostbound: secret key written to {}; the public key is above",
+        out.display()
+    );
+    Ok(0)
+}
+
+fn verify(path: &Path, public_key: Option<&str>, module: Option<&Path>) -> Result<u8, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let receipt = Receipt::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let checked = match public_key {
+        Some(k) => receipt.verify_with(k),
+        None => receipt.verify(),
+    };
+    if let Err(e) = checked {
+        println!("invalid: {e}");
+        return Ok(1);
+    }
+    if let Some(m) = module
+        && !receipt.is_for_module(&read_module(m)?)
+    {
+        println!("invalid: the receipt is for another module");
+        return Ok(1);
+    }
+    let p = &receipt.payload;
+    let ended = match p.exit_code {
+        Some(c) => format!("exited {c}"),
+        None => format!("{}: {}", p.outcome, p.detail),
+    };
+    println!(
+        "valid: {ended} · fuel {} · peak memory {} KiB · module {}",
+        p.fuel_consumed,
+        p.peak_memory_bytes.div_ceil(1024),
+        p.module_sha256
+    );
+    if public_key.is_none() {
+        println!(
+            "signed by {} (pass --public-key to require a trusted key)",
+            receipt.public_key
+        );
+    }
+    Ok(0)
 }
 
 /// A component's header has layer 1 where a core module has version 1

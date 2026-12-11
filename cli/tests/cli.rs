@@ -211,3 +211,156 @@ fn mcp_runs_wasm_with_the_servers_limits() {
     );
     assert_eq!(replies[5]["result"]["isError"], true, "{}", replies[5]);
 }
+
+/// Prints a random number and the time, so only a deterministic run repeats.
+const CLOCKY: &str = r#"(module
+  (import "wasi_snapshot_preview1" "random_get" (func $rand (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "clock_time_get" (func $time (param i32 i64 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "_start")
+    (drop (call $rand (i32.const 100) (i32.const 8)))
+    (drop (call $time (i32.const 0) (i64.const 1) (i32.const 112)))
+    (i32.store (i32.const 0) (i32.const 100))
+    (i32.store (i32.const 4) (i32.const 20))
+    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+
+#[test]
+fn record_and_replay_repeat_a_run_exactly() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = module(&dir, "clocky.wasm", CLOCKY);
+    let trace = dir.path().join("trace.json");
+    let rec = hostbound()
+        .args(["run", "--wasi", "--record"])
+        .arg(&trace)
+        .arg(&m)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(rec.status.code(), Some(0), "{rec:?}");
+    let replay = hostbound()
+        .arg("replay")
+        .arg(&trace)
+        .arg(&m)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(replay.status.code(), Some(0), "{replay:?}");
+    assert_eq!(replay.stdout, rec.stdout);
+    assert!(String::from_utf8_lossy(&replay.stderr).contains("identical"));
+
+    // A different module is refused.
+    let other = module(&dir, "echo.wasm", ECHO);
+    let wrong = hostbound()
+        .arg("replay")
+        .arg(&trace)
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert_eq!(wrong.status.code(), Some(2), "{wrong:?}");
+
+    // A tampered result is reported as a divergence.
+    let text = std::fs::read_to_string(&trace).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    v["result"]["fuel_consumed"] = serde_json::json!(1);
+    std::fs::write(&trace, v.to_string()).unwrap();
+    let diverged = hostbound()
+        .arg("replay")
+        .arg(&trace)
+        .arg(&m)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(diverged.status.code(), Some(1), "{diverged:?}");
+    assert!(String::from_utf8_lossy(&diverged.stderr).contains("fuel"));
+}
+
+#[test]
+fn receipts_are_signed_and_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = module(&dir, "echo.wasm", ECHO);
+    let key = dir.path().join("key");
+    let gen_out = hostbound().arg("keygen").arg(&key).output().unwrap();
+    assert!(gen_out.status.success(), "{gen_out:?}");
+    let public = String::from_utf8(gen_out.stdout).unwrap().trim().to_owned();
+    assert_eq!(public.len(), 64);
+    // keygen refuses to overwrite a key.
+    assert!(
+        !hostbound()
+            .arg("keygen")
+            .arg(&key)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let receipt = dir.path().join("receipt.json");
+    let run = hostbound()
+        .args(["run", "--wasi", "--receipt"])
+        .arg(&receipt)
+        .arg("--key")
+        .arg(&key)
+        .arg(&m)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(3), "{run:?}");
+
+    let ok = hostbound()
+        .arg("verify")
+        .arg(&receipt)
+        .args(["--public-key", &public, "--module"])
+        .arg(&m)
+        .output()
+        .unwrap();
+    assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+    assert!(String::from_utf8_lossy(&ok.stdout).starts_with("valid: exited 3"));
+
+    let other = module(&dir, "spin.wasm", r#"(module (func (export "_start")))"#);
+    let wrong_module = hostbound()
+        .arg("verify")
+        .arg(&receipt)
+        .arg("--module")
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert_eq!(wrong_module.status.code(), Some(1), "{wrong_module:?}");
+
+    let text = std::fs::read_to_string(&receipt).unwrap();
+    std::fs::write(
+        &receipt,
+        text.replacen("\"exit_code\": 3", "\"exit_code\": 0", 1),
+    )
+    .unwrap();
+    let tampered = hostbound().arg("verify").arg(&receipt).output().unwrap();
+    assert_eq!(tampered.status.code(), Some(1), "{tampered:?}");
+}
+
+#[test]
+fn net_flags_log_and_limit_component_sockets() {
+    let net = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/components/net.wasm");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in listener.incoming().take(1) {
+            drop(s);
+        }
+    });
+    let dest = format!("127.0.0.1:{port}");
+    let out = hostbound()
+        .args(["run", "--net", &dest, "--net-log", "--net-max-uses", "0"])
+        .arg(&net)
+        .args(["--", &dest])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.starts_with("refused"), "{stdout} {stderr}");
+    assert!(
+        stderr.contains(&format!("net tcp-connect {dest} denied")),
+        "{stderr}"
+    );
+}
