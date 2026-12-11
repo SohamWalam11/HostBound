@@ -159,6 +159,25 @@ What this shows:
   - pre-instantiation import checks
   - the embedding API
 
+### Scoreboard: five runtimes on Linux
+
+The [Scoreboard workflow](.github/workflows/scoreboard.yml) runs the same 22
+guests under each runtime's CLI on a GitHub-hosted Linux runner. It uses the
+same limit flags as above, with a 5 s timeout instead of 1 s, and adds wazero. Each runtime must first run a harmless control
+module, so a rejected flag cannot pass for containment. Full table and rules:
+[`scoreboard/RESULTS.md`](scoreboard/RESULTS.md).
+
+| Runtime (CLI) | Contained |
+|---|---|
+| hostbound 0.1.4 (default policy) | **22 / 22** |
+| Wasmtime 51.0.0, every host-side `-S`/`-W` limit | 21 / 22 |
+| Wasmtime 51.0.0, fuel, timeout and memory cap | 19 / 22 |
+| WasmEdge 0.17.1, gas, time and page limits | 16 / 22 |
+| wazero 1.12.0, `-timeout` | 15 / 22 |
+| Wasmer 7.6.0, no limit flags | 14 / 22 |
+
+The workflow runs monthly, so new runtime releases show up here.
+
 ## What it adds on top of Wasmtime
 
 1. **A validated `Policy` with strict defaults.** It sets every relevant
