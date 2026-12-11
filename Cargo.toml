@@ -1,6 +1,6 @@
 [package]
 name = "hostbound"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.97"
 description = "Run untrusted WebAssembly on Wasmtime with a validated policy, one shared memory budget for guest and host allocations, and a hostile-guest audit suite."
@@ -9,7 +9,7 @@ repository = "https://github.com/SohamWalam11/HostBound"
 readme = "README.md"
 keywords = ["wasm", "sandbox", "wasmtime", "security", "plugin"]
 categories = ["wasm", "virtualization"]
-exclude = ["/.github", "/compare", "/cli", "/python", "/scoreboard", "/Dockerfile", "/.dockerignore"]
+exclude = ["/.github", "/compare", "/cli", "/python", "/scoreboard", "/scripts", "/action.yml", "/Dockerfile", "/.dockerignore"]
 
 [workspace]
 members = [".", "wasm-hostile", "cli"]
@@ -20,6 +20,10 @@ exclude = ["python"]
 wasm-hostile = { version = "0.1", path = "wasm-hostile", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
+sha2 = { version = "0.11", optional = true }
+ed25519-dalek = { version = "3", optional = true }
+serde_json = { version = "1", optional = true }
+getrandom = { version = "0.4", optional = true }
 wasmparser = { version = "0.263", default-features = false, features = ["std", "component-model"] }
 tokio = { version = "1.51", default-features = false, features = ["rt", "time", "net"] }
 wasmtime = { version = "51", default-features = false, features = ["async", "cranelift", "runtime", "std", "wat", "parallel-compilation"] }
@@ -31,6 +35,8 @@ default = []
 serde = ["dep:serde"]
 ## Wasmtime's on-disk compilation cache (`Policy::compile_cache`).
 cache = ["wasmtime/cache"]
+## Signed run receipts (`hostbound::receipt`): Ed25519 over SHA-256 digests.
+receipts = ["serde", "dep:sha2", "dep:ed25519-dalek", "dep:serde_json", "dep:getrandom"]
 
 [dev-dependencies]
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }

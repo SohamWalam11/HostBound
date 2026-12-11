@@ -157,6 +157,43 @@ fn network_grants_are_enforced_per_address() {
 }
 
 #[test]
+fn network_guard_logs_and_limits_socket_uses() {
+    use std::sync::Arc;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in listener.incoming().take(2) {
+            drop(s);
+        }
+    });
+    let mut p = policy();
+    let w = p.enable_wasi();
+    w.network = vec![format!("127.0.0.1:{port}")];
+    w.args = vec!["net".into(), format!("127.0.0.1:{port}")];
+    let mut sandbox: Sandbox = Sandbox::new(p).unwrap();
+    let guard = Arc::new(hostbound::NetworkGuard::new().max_uses(1));
+    let g = guard.clone();
+    sandbox.on_network(move |e| g.check(e));
+    let c = sandbox.compile_component(&fixture("net")).unwrap();
+    let run = || {
+        let r = sandbox.run_component(&c, b"", ()).unwrap();
+        String::from_utf8_lossy(&r.stdout).trim().to_owned()
+    };
+    assert_eq!(run(), "connected");
+    let second = run();
+    assert!(second.starts_with("refused"), "{second}");
+    let connects: Vec<_> = guard
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == hostbound::NetworkUse::TcpConnect)
+        .collect();
+    assert_eq!(connects.len(), 2, "{:?}", guard.events());
+    assert!(connects[0].granted);
+    assert!(!connects[1].granted);
+    assert_eq!(connects[0].addr.port(), port);
+}
+
+#[test]
 fn bad_network_grant_is_a_policy_error() {
     let mut p = policy();
     p.enable_wasi().network = vec!["localhost".into()];

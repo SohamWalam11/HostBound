@@ -49,12 +49,15 @@ pub mod infer;
 mod isolated;
 mod network;
 mod policy;
+#[cfg(feature = "receipts")]
+pub mod receipt;
 mod sandbox;
 
 pub use budget::HostBudget;
 pub use component::{ComponentState, GuestComponent};
 pub use error::{DeniedImport, Error, PolicyError, Violation, ViolationKind};
 pub use isolated::{CompileWorker, compile_worker};
+pub use network::{NetworkEvent, NetworkGuard, NetworkUse};
 pub use policy::{MIN_WASI_RESOURCES, Policy, Preopen, WASM_PAGE, WasiPolicy};
 pub use sandbox::{GuestModule, Outcome, RunReport, Sandbox, SandboxState, read_guest_bytes};
 

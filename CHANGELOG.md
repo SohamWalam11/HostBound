@@ -6,6 +6,32 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
+## [0.1.5]
+
+Operating untrusted code at scale: a GitHub Action, record and replay,
+signed run receipts, and network quotas with a connection log.
+
+### Added
+
+- `Sandbox::on_network`: a hook called for every socket address a component
+  uses (bind, listen, accept, connect, send, receive) with the allowlist's
+  decision. It can log the use and deny it.
+- `NetworkGuard`, a ready-made hook: a total quota and a per-second rate
+  limit on connects, accepts, sends and receives, plus a bounded log. The
+  CLI has `run --net DEST`, `--net-max-uses`, `--net-per-second` and
+  `--net-log`.
+- `hostbound::receipt` (feature `receipts`): Ed25519-signed run receipts
+  with digests of the module, policy, stdin and output, the outcome, fuel
+  and peak memory. The CLI has `keygen`, `run --receipt FILE --key FILE`
+  and `verify`.
+- Record and replay: `hostbound run --record trace.json` runs in
+  deterministic mode and writes a trace. `hostbound replay trace.json
+  module.wasm` repeats the run and reports any difference.
+- A GitHub Action (`uses: SohamWalam11/HostBound@v0.1.5`) for `diff`,
+  `infer`, `audit` and `run`. A Binaries workflow attaches prebuilt CLI
+  archives for Linux, macOS and Windows to each release, and the action
+  downloads them.
+
 ## [0.1.4]
 
 Tools for running code you did not write: an MCP server and Python bindings
