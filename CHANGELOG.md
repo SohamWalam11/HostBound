@@ -6,6 +6,16 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
+### Added
+
+- `Tainted<T>`: guest-supplied values that must be checked (`verify`,
+  `below`) or explicitly released (`into_unverified`) before use.
+  `read_guest` and `read_guest_str` return guest bytes as `Tainted`;
+  `write_guest_bytes` copies results back with bounds checks.
+- `Sandbox::fuzz_host_fns`: runs every granted host function from generated
+  guests with edge-case arguments and reports panics and blocking, with a
+  seed for replay.
+
 ### Changed
 
 - The CLI is published to crates.io: `cargo install hostbound-cli`.

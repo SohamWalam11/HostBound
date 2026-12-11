@@ -11,7 +11,7 @@ does the protecting, and what it does not cover.
 | Guest module bytes | **No** | Assumed written by an attacker. |
 | Guest stdin | Yes | You choose it. |
 | `Policy` | Yes | Written by you. It is validated for mistakes, not for malice. |
-| Host functions you register | Yes, and they are a risk | They run outside the sandbox with full process rights. |
+| Host functions you register | Yes, and they are a risk | They run outside the sandbox with full process rights. Every argument and every byte they read from the guest is attacker-chosen: `Tainted`, `read_guest` and `Sandbox::fuzz_host_fns` help (see below). |
 | `hostbound` | Yes | About 1.8k lines in `src/` (including unit tests and the hostile suite), `unsafe_code = "forbid"`. |
 | Wasmtime, Cranelift, `wasmtime-wasi` | Yes | The isolation itself comes from here. |
 | OS, hardware | Yes | |
@@ -81,6 +81,17 @@ property.
 - **A custom host function that blocks its thread** (synchronous I/O, a lock,
   `thread::sleep`) cannot be interrupted. The timeout fires only after it
   returns. Keep host functions short and non-blocking.
+  `Sandbox::fuzz_host_fns` reports host functions that run past the deadline.
+- **A host function that trusts guest values.** Pointers, lengths, indices
+  and bytes from the guest are chosen by the attacker (the "tainted data"
+  problem of RLBox, USENIX Security 2020). hostbound gives you the tools but
+  cannot check your logic: `Tainted<T>` has no `Deref`, so using a guest
+  value needs `verify` (with a check) or `into_unverified` (visible in
+  review); `read_guest`/`read_guest_str`/`write_guest_bytes` check bounds,
+  overflow and size; `Sandbox::fuzz_host_fns` calls each host function with
+  edge-case arguments and reports panics. Double fetches cannot come from the
+  guest: shared memories are not compiled in, so guest memory does not change
+  during a host call. Read each range once and check the copy.
 - **A host function that allocates without calling `charge`** is invisible
   to the budget. `hostbound` cannot see allocations it is not told about.
 - **Host memory Wasmtime uses for its own bookkeeping** is not counted

@@ -299,19 +299,36 @@ The GIL is released while the guest runs. See [`python/`](python/README.md).
 
 ## Host functions
 
-Host functions run outside the sandbox. Grant them explicitly, read guest
-memory through `read_guest_bytes`, which is size-capped, and charge
-anything you keep:
+Host functions run outside the sandbox, and every argument the guest passes
+them is chosen by an attacker. Grant them explicitly, read guest memory with
+`read_guest`, which is size-capped and bounds-checked and returns the bytes as
+`Tainted`, check before you use, and charge anything you keep:
 
 ```rust
 policy.allow_host_import("host", "log");
 let mut sandbox = Sandbox::<Vec<String>>::new(policy)?;
 sandbox.host_fn("host", "log", |mut caller: Caller<'_, SandboxState<Vec<String>>>, ptr: u32, len: u32| {
-    let bytes = read_guest_bytes(&mut caller, ptr, len)?;   // <= max_hostcall_bytes
-    caller.data_mut().charge(bytes.len() as u64)?;         // counts against the budget
-    caller.data_mut().data_mut().push(String::from_utf8_lossy(&bytes).into());
+    let text = read_guest_str(&mut caller, ptr, len)?      // <= max_hostcall_bytes, UTF-8
+        .verify(|s| if s.chars().all(|c| !c.is_control()) { Ok(s) } else { Err(wasmtime::Error::msg("control characters")) })?;
+    caller.data_mut().charge(text.len() as u64)?;          // counts against the budget
+    caller.data_mut().data_mut().push(text);
     Ok(())
 })?;
+```
+
+`Tainted<T>` has no `Deref`: a guest value comes out only through `verify`,
+which runs your check, or `into_unverified`, which makes skipping the check
+visible in review. `Tainted::new(i).below(n)?` checks an index.
+`write_guest_bytes` copies results back with the same bounds checks.
+
+Then fuzz them. `fuzz_host_fns` generates guests that call every granted host
+function with hostile arguments (0, -1, type extremes, the last bytes of
+memory, NaN) and reports panics and functions that block past the deadline.
+The same seed gives the same guests:
+
+```rust
+let report = sandbox.fuzz_host_fns(500, /* seed */ 1, Vec::new)?;
+assert!(report.passed(), "{report}");
 ```
 
 See [`examples/plugin_host.rs`](examples/plugin_host.rs) for a complete
