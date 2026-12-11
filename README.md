@@ -211,7 +211,7 @@ assert!(report.passed(), "{report}");
 The `hostbound` command runs a module under a policy without writing any Rust:
 
 ```sh
-cargo install --git https://github.com/SohamWalam11/HostBound hostbound-cli
+cargo install hostbound-cli
 # or: docker run --rm -i -v "$PWD:/work" ghcr.io/sohamwalam11/hostbound run app.wasm
 
 hostbound run app.wasm --wasi --dir ./data:/data -- arg1 < input.txt

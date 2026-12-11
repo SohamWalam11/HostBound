@@ -6,6 +6,10 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
+### Changed
+
+- The CLI is published to crates.io: `cargo install hostbound-cli`.
+
 ## [0.1.5]
 
 Operating untrusted code at scale: a GitHub Action, record and replay,

@@ -6,7 +6,9 @@ rust-version = "1.97"
 description = "Command-line front end for hostbound: run a Wasm module under a policy, or run the hostile-guest audit."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/SohamWalam11/HostBound"
-publish = false
+readme = "../README.md"
+keywords = ["wasm", "sandbox", "wasmtime", "cli", "mcp"]
+categories = ["command-line-utilities", "wasm"]
 
 [[bin]]
 name = "hostbound"
@@ -15,7 +17,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-hostbound = { path = "..", features = ["serde", "receipts"] }
+hostbound = { version = "0.1.5", path = "..", features = ["serde", "receipts"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.9"
 serde = { version = "1", features = ["derive"] }
