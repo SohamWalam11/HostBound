@@ -507,6 +507,9 @@ modules, when those sources don't trust each other.
   - a worker's memory while compiling: set an OS limit on it
   - Wasmtime bugs, unless you use `run_isolated` (below)
   - side channels (made hard, not prevented: see "Timing side channels")
+  - memory bugs *inside* the guest: a buffer overflow in a C guest still
+    works in linear memory and can forge its output. Treat guest output as
+    untrusted input; `hostbound infer` warns when a module is built that way
 
   If those matter, add OS isolation (process, seccomp, container, cgroup).
 

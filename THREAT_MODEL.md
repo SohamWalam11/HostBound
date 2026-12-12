@@ -150,6 +150,16 @@ property.
   functions. A component is allowed at least 32 core instances, tables and
   memories, because ordinary components are made of several. The byte budget
   still bounds what they allocate.
+- **Memory safety inside the guest.** The sandbox keeps a guest away from
+  the host, not from itself. Linear memory has no guard pages between
+  objects, no stack canaries and no ASLR, so a buffer overflow in C, C++ or
+  unsafe Rust compiled to Wasm still overwrites neighbouring data and can
+  redirect `call_indirect` to any function of the same type (Lehmann, Kinder
+  and Pradel, USENIX Security 2020). A guest that processes attacker input
+  can therefore be made to return forged results while every limit holds
+  (`tests/guest_integrity.rs` shows one). Validate guest output on the host
+  as you would any untrusted input. `infer` notes when a module keeps a stack
+  in linear memory, makes indirect calls or exports its memory.
 - **Timing side channels.** Not prevented, made hard: the WASI clocks step
   every `clock_resolution_ns` (100 µs by default) at secretly jittered
   moments, there are no threads to build a counting timer, and Cranelift's

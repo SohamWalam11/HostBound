@@ -25,6 +25,9 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 - `Policy::clock_resolution_ns`: coarse, jittered WASI clocks against
   timing side channels. `hostile::timer_resolution` measures the finest timer
   a guest can build; `hostbound audit` prints it.
+- `infer::Capabilities::integrity` and matching notes: whether a module makes
+  indirect calls, exports its memory or keeps a stack in linear memory, the
+  features that let memory bugs inside the guest change its output.
 
 ### Changed
 
