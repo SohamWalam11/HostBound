@@ -43,17 +43,20 @@
 mod boundary;
 mod budget;
 mod component;
+mod confine;
 mod deterministic;
 mod error;
 pub mod hostfuzz;
 pub mod hostile;
 pub mod infer;
 mod isolated;
+mod isolated_run;
 mod network;
 mod policy;
 #[cfg(feature = "receipts")]
 pub mod receipt;
 mod sandbox;
+mod wire;
 
 pub use boundary::{Tainted, read_guest, read_guest_str, write_guest_bytes};
 pub use budget::HostBudget;
@@ -61,6 +64,7 @@ pub use component::{ComponentState, GuestComponent};
 pub use error::{DeniedImport, Error, PolicyError, Violation, ViolationKind};
 pub use isolated::{CompileWorker, compile_worker};
 pub use network::{NetworkEvent, NetworkGuard, NetworkUse};
+pub use isolated_run::{IsolatedOutcome, IsolatedReport};
 pub use policy::{MIN_WASI_RESOURCES, Policy, Preopen, WASM_PAGE, WasiPolicy};
 pub use sandbox::{GuestModule, Outcome, RunReport, Sandbox, SandboxState, read_guest_bytes};
 

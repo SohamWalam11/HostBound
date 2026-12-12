@@ -25,8 +25,10 @@ use crate::error::{Error, Violation};
 /// Set in the worker's environment to the guest's stack limit in bytes; with
 /// a `serve:` prefix, the worker compiles a stream of modules (see
 /// [`CompileWorker`]).
-const WORKER_ENV: &str = "HOSTBOUND_COMPILE_WORKER";
+pub(crate) const WORKER_ENV: &str = "HOSTBOUND_COMPILE_WORKER";
 const SERVE: &str = "serve:";
+/// Value of [`WORKER_ENV`] for a run worker ([`crate::Sandbox::run_isolated`]).
+pub(crate) const RUN: &str = "run";
 /// First bytes of every artifact the worker writes, so a program that is not
 /// a worker cannot be mistaken for one.
 const MAGIC: &[u8] = b"hostbound-artifact-v1\n";
@@ -34,13 +36,25 @@ const MAGIC: &[u8] = b"hostbound-artifact-v1\n";
 /// Turns this process into a compile worker when the parent asked for one.
 ///
 /// Call this first in `main` of any program passed to
-/// [`Sandbox::compile_isolated`](crate::Sandbox::compile_isolated). In a
-/// normal run it returns immediately. In a worker run it reads a module from
-/// stdin, writes the artifact to stdout and exits without returning.
+/// [`Sandbox::compile_isolated`](crate::Sandbox::compile_isolated),
+/// [`CompileWorker`] or [`Sandbox::run_isolated`](crate::Sandbox::run_isolated).
+/// In a normal run it returns immediately. In a worker run it reads its
+/// request from stdin, writes the artifact (or, for `run_isolated`, the run
+/// report) to stdout and exits without returning.
 pub fn compile_worker() {
     let Ok(value) = std::env::var(WORKER_ENV) else {
         return;
     };
+    if value == RUN {
+        let code = match crate::isolated_run::worker() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("hostbound run worker: {e}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
     let (serve, stack) = match value.strip_prefix(SERVE) {
         Some(rest) => (true, rest),
         None => (false, value.as_str()),

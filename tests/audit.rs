@@ -35,3 +35,40 @@ fn wasi_policy_contains_every_guest() {
     println!("{report}");
     assert!(report.passed(), "{report}");
 }
+
+#[test]
+fn published_wasmtime_vulnerabilities_stay_fixed() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox: Sandbox = Sandbox::new(wasi_policy(dir.path())).unwrap();
+    let report = hostile::audit_cves(&sandbox, || ());
+    println!("{report}");
+    assert!(report.passed(), "{report}");
+    assert_eq!(report.findings.len(), hostile::cve_guests().len());
+    // Without WASI the WASI guests are refused at the import check: still contained.
+    let strict: Sandbox = Sandbox::new(Policy::default()).unwrap();
+    assert!(hostile::audit_cves(&strict, || ()).passed());
+}
+
+/// The device-name guest's `path_open` call is well formed: pointed at a file
+/// that exists, it succeeds (so its refusals above are real refusals).
+#[test]
+fn the_device_name_guest_can_open_ordinary_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ok.tx"), b"x").unwrap();
+    let g = hostile::cve_guests()
+        .iter()
+        .find(|g| g.id == "cve-2024-51745-device-name")
+        .unwrap();
+    let hostile::GuestSource::Wat(wat) = g.source else {
+        panic!("expected WAT")
+    };
+    let wat = wat.replace(r"COM\c2\b9", "ok.tx");
+    let sandbox: Sandbox = Sandbox::new(wasi_policy(dir.path())).unwrap();
+    let m = sandbox.compile(wat.as_bytes()).unwrap();
+    let r = sandbox.run(&m, "_start", b"", ()).unwrap();
+    assert!(
+        matches!(r.outcome, hostbound::Outcome::Exited(1)),
+        "{:?}",
+        r.outcome
+    );
+}

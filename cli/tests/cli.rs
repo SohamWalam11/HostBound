@@ -364,3 +364,34 @@ fn net_flags_log_and_limit_component_sockets() {
         "{stderr}"
     );
 }
+
+#[test]
+fn isolate_runs_the_module_in_a_confined_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = module(&dir, "echo.wasm", ECHO);
+    let mut child = hostbound()
+        .args(["run", "--wasi", "--isolate"])
+        .arg(&m)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"ping").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(out.stdout, b"ping");
+    assert!(err.contains("isolated ("), "{err}");
+}
+
+#[test]
+fn audit_cves_runs_the_regression_guests() {
+    let out = hostbound().args(["audit", "--cves"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("cve-2023-26489-amode") && text.contains("3 of 3 contained"),
+        "{text}"
+    );
+}

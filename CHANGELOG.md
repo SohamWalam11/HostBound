@@ -15,6 +15,13 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 - `Sandbox::fuzz_host_fns`: runs every granted host function from generated
   guests with edge-case arguments and reports panics and blocking, with a
   seed for replay.
+- `Sandbox::run_isolated`: compiles and runs a module in a worker process
+  confined by the OS (Landlock and seccomp on Linux, a Job Object on
+  Windows), so a Wasmtime bug reaches the worker, not the host.
+  `hostbound run --isolate` in the CLI.
+- `hostile::cve_guests` and `audit_cves` (`hostbound audit --cves`):
+  regression guests for CVE-2023-26489, CVE-2024-51745 and CVE-2025-53901.
+  `wasm-hostile` 0.1.1 adds `cve_guests` and `audit_guests_with`.
 
 ### Changed
 

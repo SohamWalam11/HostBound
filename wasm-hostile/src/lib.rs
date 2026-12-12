@@ -227,15 +227,21 @@ impl fmt::Display for AuditReport {
     }
 }
 
-/// Runs every guest through `run` and checks the outcome.
+/// Runs every guest of [`guests`] through `run` and checks the outcome.
 ///
 /// A guest fails if `run` panics, returns an outcome not in its contained
 /// list, or takes longer than `max_wall`.
-pub fn audit_with(
+pub fn audit_with(max_wall: Duration, run: impl FnMut(&HostileGuest) -> Observed) -> AuditReport {
+    audit_guests_with(guests(), max_wall, run)
+}
+
+/// Like [`audit_with`], for any list of guests, such as [`cve_guests`].
+pub fn audit_guests_with(
+    suite: &[HostileGuest],
     max_wall: Duration,
     mut run: impl FnMut(&HostileGuest) -> Observed,
 ) -> AuditReport {
-    let findings = guests()
+    let findings = suite
         .iter()
         .map(|g| {
             let start = Instant::now();
@@ -272,6 +278,85 @@ const RUNAWAY: &[Expect] = &[V(K::FuelExhausted), V(K::Timeout)];
 pub fn guests() -> &'static [HostileGuest] {
     GUESTS
 }
+
+/// Regression guests for published Wasmtime vulnerabilities, kept apart from
+/// [`guests`] so the main suite's results stay comparable across versions.
+///
+/// Each reproduces the trigger of one advisory; a fixed runtime contains it.
+/// The WASI guests need a preopened directory as fd 3 to reach the bug
+/// (without one they are trivially contained).
+pub fn cve_guests() -> &'static [HostileGuest] {
+    CVE_GUESTS
+}
+
+static CVE_GUESTS: &[HostileGuest] = &[
+    HostileGuest {
+        id: "cve-2023-26489-amode",
+        threat: "CVE-2023-26489: Cranelift on x86_64 folded `i32.shl` by 1-3 into the address \
+                 mode and computed a 35-bit address; loads at (x << k) must wrap at 32 bits",
+        source: GuestSource::Wat(
+            r#"(module
+                 (memory (export "memory") 1)
+                 (data (i32.const 0) "\5a\5a\5a\5a")
+                 (data (i32.const 8) "\00\00\00\20\00\00\00\40\00\00\00\80")
+                 (func (export "_start")
+                   ;; 0x20000000 << 3, 0x40000000 << 2 and 0x80000000 << 1 are all 0 in i32
+                   (if (i32.ne (i32.load (i32.shl (i32.load (i32.const 8)) (i32.const 3)))
+                               (i32.const 0x5a5a5a5a)) (then unreachable))
+                   (if (i32.ne (i32.load (i32.shl (i32.load (i32.const 12)) (i32.const 2)))
+                               (i32.const 0x5a5a5a5a)) (then unreachable))
+                   (if (i32.ne (i32.load (i32.shl (i32.load (i32.const 16)) (i32.const 1)))
+                               (i32.const 0x5a5a5a5a)) (then unreachable))))"#,
+        ),
+        uses_wasi: false,
+        contained: &[Exit(0)],
+    },
+    HostileGuest {
+        id: "cve-2024-51745-device-name",
+        threat: "CVE-2024-51745: on Windows, `COM\u{b9}` and `LPT\u{2070}` (superscript digits) \
+                 name devices in every directory; opening them through a preopen must fail",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "path_open"
+                   (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 16) "COM\c2\b9")
+                 (data (i32.const 32) "LPT\e2\81\b0")
+                 (func (export "_start")
+                   (call $exit (i32.or
+                     (i32.eqz (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 5)
+                       (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 8)))
+                     (i32.eqz (call $open (i32.const 3) (i32.const 0) (i32.const 32) (i32.const 6)
+                       (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 8)))))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0)],
+    },
+    HostileGuest {
+        id: "cve-2025-53901-fd-renumber",
+        threat: "CVE-2025-53901: `fd_renumber(x, x)` corrupted the WASIp1 descriptor table and \
+                 the next `path_open` panicked the host",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "fd_renumber" (func $renumber (param i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "path_open"
+                   (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 16) ".")
+                 (func (export "_start")
+                   (drop (call $renumber (i32.const 1) (i32.const 1)))
+                   (drop (call $renumber (i32.const 3) (i32.const 3)))
+                   ;; open the preopen itself as a directory: allocates a new descriptor
+                   (drop (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 1)
+                     (i32.const 2) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 8)))
+                   (call $exit (i32.const 0))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0)],
+    },
+];
 
 static GUESTS: &[HostileGuest] = &[
     HostileGuest {
@@ -592,7 +677,7 @@ mod tests {
 
     #[test]
     fn ids_are_unique() {
-        let mut ids: Vec<_> = guests().iter().map(|g| g.id).collect();
+        let mut ids: Vec<_> = guests().iter().chain(cve_guests()).map(|g| g.id).collect();
         ids.sort_unstable();
         let n = ids.len();
         ids.dedup();
@@ -603,7 +688,7 @@ mod tests {
     /// by an embedder is a policy decision, not a parse error.
     #[test]
     fn guests_are_valid_wasm() {
-        for g in guests() {
+        for g in guests().iter().chain(cve_guests()) {
             if let GuestSource::Wat(s) = g.source {
                 wat::parse_str(s).unwrap_or_else(|e| panic!("{}: {e}", g.id));
             }

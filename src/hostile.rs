@@ -24,6 +24,21 @@ pub fn audit<T: Send + 'static>(sandbox: &Sandbox<T>, mut data: impl FnMut() -> 
     })
 }
 
+/// Runs [`cve_guests`] through `sandbox`. Give the policy a preopened
+/// directory (a scratch one): the WASI guests attack through fd 3.
+pub fn audit_cves<T: Send + 'static>(
+    sandbox: &Sandbox<T>,
+    mut data: impl FnMut() -> T,
+) -> AuditReport {
+    let max_wall = Duration::from_millis(sandbox.policy().timeout_ms) + Duration::from_secs(1);
+    audit_guests_with(cve_guests(), max_wall, |g| {
+        let result = sandbox
+            .compile(&g.bytes())
+            .and_then(|m| sandbox.run(&m, "_start", b"", data()));
+        observe(&result)
+    })
+}
+
 /// Converts a `hostbound` result into an [`Observed`].
 pub fn observe<T>(result: &Result<RunReport<T>, Error>) -> Observed {
     match result {

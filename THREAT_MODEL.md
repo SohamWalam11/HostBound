@@ -12,7 +12,7 @@ does the protecting, and what it does not cover.
 | Guest stdin | Yes | You choose it. |
 | `Policy` | Yes | Written by you. It is validated for mistakes, not for malice. |
 | Host functions you register | Yes, and they are a risk | They run outside the sandbox with full process rights. Every argument and every byte they read from the guest is attacker-chosen: `Tainted`, `read_guest` and `Sandbox::fuzz_host_fns` help (see below). |
-| `hostbound` | Yes | About 1.8k lines in `src/` (including unit tests and the hostile suite), `unsafe_code = "forbid"`. |
+| `hostbound` | Yes | `unsafe_code = "deny"` with two audited exceptions: loading a compile worker's artifact (`src/isolated.rs`) and the Windows Job Object calls (`src/confine.rs`). |
 | Wasmtime, Cranelift, `wasmtime-wasi` | Yes | The isolation itself comes from here. |
 | OS, hardware | Yes | |
 
@@ -44,9 +44,22 @@ property.
    - the module size cap, checked before compilation
    - the Tokio timeout that cancels a WASI host call that is waiting
    - `read_guest_bytes` size and bounds checks
-4. **OS or container level: not provided.** Anything that must hold even if
-   Wasmtime has a bug needs process isolation: seccomp, a container, a VM,
-   cgroups for memory, and rlimits.
+4. **OS level: `Sandbox::run_isolated` only.** Anything that must hold even if
+   Wasmtime has a bug needs process isolation. `run_isolated` compiles and
+   runs the guest in a worker process and confines it:
+   - Linux: Landlock limits the filesystem to the preopens (kernel 5.13+,
+     best effort); a seccomp deny list refuses new processes, `ptrace`,
+     cross-process memory access, kernel modules, mounts, namespaces, BPF,
+     `io_uring` and, without network grants, sockets.
+   - Windows: a Job Object caps committed memory (budget + 512 MiB),
+     forbids child processes and kills the worker with the job.
+   - macOS: the process boundary only.
+
+   `RunReport` cannot be returned across the boundary, so custom host
+   functions are not supported there. The seccomp filter is a deny list, not
+   an allow list, and Linux workers get no memory cap (Wasmtime's address
+   space reservations rule out `RLIMIT_AS`): put them in a cgroup. A VM is
+   still the strongest boundary.
 
 ## Threats
 

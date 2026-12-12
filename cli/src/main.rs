@@ -59,6 +59,10 @@ enum Command {
         /// and one writable preopened directory.
         #[arg(long)]
         policy: Option<PathBuf>,
+        /// Also run the regression guests for published Wasmtime
+        /// vulnerabilities (CVE-2023-26489, CVE-2024-51745, CVE-2025-53901).
+        #[arg(long)]
+        cves: bool,
     },
     /// Print the default policy as TOML, as a starting point for `--policy`.
     Policy,
@@ -150,8 +154,13 @@ struct RunArgs {
     entry: String,
     /// Compile core modules in this process instead of a worker process
     /// that is killed at the compile deadline.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "isolate")]
     no_isolate: bool,
+    /// Compile *and run* a core module in a worker process confined by the
+    /// OS (seccomp and Landlock on Linux, a Job Object on Windows), so a
+    /// Wasmtime bug reaches that process, not this one.
+    #[arg(long, conflicts_with_all = ["record", "receipt", "net_max_uses", "net_per_second", "net_log"])]
+    isolate: bool,
     /// Deadline for compiling, in milliseconds.
     #[arg(long, default_value_t = 30_000)]
     compile_timeout_ms: u64,
@@ -188,7 +197,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Run(args) => run(*args),
-        Command::Audit { policy } => audit(policy.as_deref()),
+        Command::Audit { policy, cves } => audit(policy.as_deref(), cves),
         Command::Policy => print_policy(),
         Command::Infer { module } => infer_policy(&module),
         Command::Diff { old, new, strict } => diff(&old, &new, strict),
@@ -305,6 +314,23 @@ fn run(a: RunArgs) -> Result<u8, String> {
         v
     };
 
+    if a.isolate {
+        if is_component(&bytes) {
+            return Err("--isolate runs core modules only".into());
+        }
+        let sandbox: Sandbox = Sandbox::new(policy).map_err(|e| e.to_string())?;
+        let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+        let r = sandbox
+            .run_isolated(
+                &bytes,
+                &a.entry,
+                &stdin,
+                &exe,
+                Duration::from_millis(a.compile_timeout_ms),
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(finish_isolated(&r));
+    }
     let guard = (a.net_log || a.net_max_uses.is_some() || a.net_per_second.is_some()).then(|| {
         let mut g = hostbound::NetworkGuard::new();
         if let Some(n) = a.net_max_uses {
@@ -526,7 +552,34 @@ fn finish(r: &RunReport<()>) -> u8 {
     code
 }
 
-fn audit(policy: Option<&Path>) -> Result<u8, String> {
+fn finish_isolated(r: &hostbound::IsolatedReport) -> u8 {
+    use hostbound::IsolatedOutcome as O;
+    let _ = std::io::stdout().write_all(&r.stdout);
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().write_all(&r.stderr);
+    let (what, code) = match &r.outcome {
+        O::Exited(c) => (format!("exited {c}"), u8::try_from(*c).unwrap_or(1)),
+        O::Violation { message, .. } => (format!("stopped: {message}"), EXIT_VIOLATION),
+        O::Trap(t) => (format!("trapped: {t}"), EXIT_TRAP),
+        O::Rejected(m) => (format!("module rejected: {m}"), EXIT_USAGE),
+        O::WorkerDied(m) => (format!("worker died: {m}"), EXIT_TRAP),
+        _ => ("unknown outcome".to_owned(), EXIT_TRAP),
+    };
+    let confined = if r.confinement.is_empty() {
+        "process only".to_owned()
+    } else {
+        r.confinement.join(", ")
+    };
+    eprintln!(
+        "hostbound: {what} · fuel {} · peak memory {} KiB · {:.1} ms · isolated ({confined})",
+        r.fuel_consumed,
+        r.peak_budget_bytes.div_ceil(1024),
+        r.elapsed.as_secs_f64() * 1000.0,
+    );
+    code
+}
+
+fn audit(policy: Option<&Path>, cves: bool) -> Result<u8, String> {
     let dir = std::env::temp_dir().join(format!("hostbound-audit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let policy = match policy {
@@ -543,9 +596,15 @@ fn audit(policy: Option<&Path>) -> Result<u8, String> {
     };
     let sandbox: Sandbox = Sandbox::new(policy).map_err(|e| e.to_string())?;
     let report = hostbound::hostile::audit(&sandbox, || ());
-    let _ = std::fs::remove_dir_all(&dir);
     println!("{report}");
-    Ok(if report.passed() { 0 } else { 1 })
+    let mut passed = report.passed();
+    if cves {
+        let cve = hostbound::hostile::audit_cves(&sandbox, || ());
+        println!("{cve}");
+        passed &= cve.passed();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(if passed { 0 } else { 1 })
 }
 
 /// Reads a `.wasm` file, or a `.wat` text file and assembles it.

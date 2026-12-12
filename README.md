@@ -460,8 +460,8 @@ fn main() {
 ```
 
 The worker returns a precompiled artifact over a pipe; the parent checks
-imports as usual. Loading the artifact is the crate's single `unsafe` block
-(`src/isolated.rs`, with its justification). A program that does not call
+imports as usual. Loading the artifact is one of the crate's two audited
+`unsafe` blocks (`src/isolated.rs`, with its justification). A program that does not call
 `compile_worker` is detected and refused, never trusted.
 
 Starting a process costs milliseconds per compile. `CompileWorker` keeps one
@@ -490,10 +490,43 @@ modules, when those sources don't trust each other.
   - host allocations nobody charges
   - compile time, unless you use `compile_isolated`
   - a worker's memory while compiling: set an OS limit on it
-  - Wasmtime bugs
+  - Wasmtime bugs, unless you use `run_isolated` (below)
   - side channels
 
   If those matter, add OS isolation (process, seccomp, container, cgroup).
+
+## Running untrusted modules in a confined worker
+
+`compile_isolated` keeps a hostile compile out of your process.
+`run_isolated` keeps the whole run out. A worker process (your own program)
+confines itself, compiles and runs the module under the same policy, and
+sends the report back. A guest that escapes Wasmtime through a runtime bug
+lands in a disposable, confined process, and you see `WorkerDied`:
+
+```rust
+fn main() {
+    hostbound::compile_worker();          // first line: makes this program a worker
+    // ...
+    let exe = std::env::current_exe()?;
+    let report = sandbox.run_isolated(&bytes, "_start", b"", &exe, Duration::from_secs(5))?;
+    println!("{:?} under {:?}", report.outcome, report.confinement);
+}
+```
+
+| OS | Confinement |
+|---|---|
+| Linux | Landlock: only the preopens are visible (kernel 5.13+). seccomp: no new processes, `ptrace`, mounts, namespaces, BPF, `io_uring` or kernel modules, and no sockets without network grants. |
+| Windows | Job Object: committed memory capped at the budget + 512 MiB, no child processes, killed with the job. |
+| macOS | Process boundary only. |
+
+`report.confinement` lists what was in force. Host functions cannot cross the
+process boundary, so the policy must not grant any. From the command line:
+`hostbound run --isolate app.wasm`.
+
+`hostile::audit_cves` (or `hostbound audit --cves`) runs regression guests
+for published Wasmtime vulnerabilities: CVE-2023-26489 (a 35-bit address on
+x86_64), CVE-2024-51745 (Windows device names) and CVE-2025-53901 (a host
+panic after `fd_renumber`).
 - **Randomized testing:** `tests/random_guests.rs` generates valid modules
   with `wasm-smith` and checks the budget and timeout hold for every one. 400
   cases passed; CI runs 60.
