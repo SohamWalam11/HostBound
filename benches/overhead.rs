@@ -62,20 +62,24 @@ fn bench(c: &mut Criterion) {
         .func_wrap("env", "tick", |mut c: Caller<'_, u64>| *c.data_mut() += 1)
         .unwrap();
 
-    let mut sandbox = Sandbox::<u64>::new(policy()).unwrap();
-    sandbox
-        .host_fn(
-            "env",
-            "tick",
-            |mut c: Caller<'_, SandboxState<u64>>| -> wasmtime::Result<()> {
-                // Charge and release a byte so the budget path is measured.
-                c.data_mut().charge(1)?;
-                c.data_mut().release(1);
-                *c.data_mut().data_mut() += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
+    let with_tick = |mut sandbox: Sandbox<u64>| {
+        sandbox
+            .host_fn(
+                "env",
+                "tick",
+                |mut c: Caller<'_, SandboxState<u64>>| -> wasmtime::Result<()> {
+                    // Charge and release a byte so the budget path is measured.
+                    c.data_mut().charge(1)?;
+                    c.data_mut().release(1);
+                    *c.data_mut().data_mut() += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        sandbox
+    };
+    let sandbox = with_tick(Sandbox::new(policy()).unwrap());
+    let pooled = with_tick(Sandbox::new_pooled(policy(), 16).unwrap());
 
     for (name, wat) in [
         ("startup", EMPTY),
@@ -91,6 +95,13 @@ fn bench(c: &mut Criterion) {
         g.bench_function("hostbound", |b| {
             b.iter(|| {
                 let r = sandbox.run(&guarded, "_start", b"", 0).unwrap();
+                assert!(matches!(r.outcome, hostbound::Outcome::Exited(0)));
+            })
+        });
+        let in_pool = pooled.compile(wat.as_bytes()).unwrap();
+        g.bench_function("hostbound_pooled", |b| {
+            b.iter(|| {
+                let r = pooled.run(&in_pool, "_start", b"", 0).unwrap();
                 assert!(matches!(r.outcome, hostbound::Outcome::Exited(0)));
             })
         });

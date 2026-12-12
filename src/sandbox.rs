@@ -51,6 +51,8 @@ pub struct Sandbox<T: Send + 'static = ()> {
     /// Called for every socket address a component uses (see
     /// [`Sandbox::on_network`]).
     network_hook: Option<crate::network::Hook>,
+    /// Built by [`Sandbox::new_pooled`].
+    pooled: bool,
 }
 
 /// A module that passed size, validity and import checks for one sandbox.
@@ -185,8 +187,52 @@ impl<T: Send + 'static> Sandbox<T> {
     /// Validates `policy` and builds the engine and linker.
     pub fn new(policy: Policy) -> Result<Self, Error> {
         policy.validate()?;
+        let config = config_for(policy.max_wasm_stack_bytes, policy.compile_cache)?;
+        Self::with_config(policy, config)
+    }
 
-        let engine = engine_for(policy.max_wasm_stack_bytes, policy.compile_cache)?;
+    /// Like [`Sandbox::new`], but with Wasmtime's pooling allocator sized for
+    /// `concurrent_runs` runs at once, each within `policy`'s limits.
+    ///
+    /// Memories, tables and stacks are reserved once, up front, and reused
+    /// (zeroed) by later runs, so a run starts faster and many can share a
+    /// process; see `benches/overhead.rs`. The cost is address space reserved
+    /// for every slot even while idle (on 64-bit hosts, about 4 GiB plus
+    /// guard pages per memory, nearly all of it never committed).
+    ///
+    /// A run that finds every slot in use fails with [`Error::Setup`] instead
+    /// of waiting; size `concurrent_runs` to the runs you allow at once.
+    pub fn new_pooled(policy: Policy, concurrent_runs: u32) -> Result<Self, Error> {
+        policy.validate()?;
+        if concurrent_runs == 0 {
+            return Err(Error::Setup("`concurrent_runs` must be at least 1".into()));
+        }
+        let mut config = config_for(policy.max_wasm_stack_bytes, policy.compile_cache)?;
+        let n = concurrent_runs;
+        let count = |x: usize| u32::try_from(x).unwrap_or(u32::MAX);
+        let mut pool = wasmtime::PoolingAllocationConfig::default();
+        pool.total_core_instances(n.saturating_mul(count(policy.max_instances)))
+            .total_component_instances(n)
+            .total_memories(n.saturating_mul(count(policy.max_memories)))
+            .total_tables(n.saturating_mul(count(policy.max_tables)))
+            .total_stacks(n)
+            .max_core_instances_per_component(count(policy.max_instances))
+            .max_memories_per_component(count(policy.max_memories))
+            .max_tables_per_component(count(policy.max_tables))
+            .max_memories_per_module(count(policy.max_memories))
+            .max_tables_per_module(count(policy.max_tables))
+            // A memory or table cannot outgrow the budget anyway; larger
+            // ones are refused by the limiter, as without the pool.
+            .max_memory_size(usize::try_from(policy.memory_budget_bytes).unwrap_or(usize::MAX))
+            .table_elements(usize::try_from(policy.max_table_elements).unwrap_or(usize::MAX));
+        config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));
+        let mut sandbox = Self::with_config(policy, config)?;
+        sandbox.pooled = true;
+        Ok(sandbox)
+    }
+
+    fn with_config(policy: Policy, config: Config) -> Result<Self, Error> {
+        let engine = Engine::new(&config).map_err(setup)?;
 
         let mut linker = Linker::new(&engine);
         let mut provided = BTreeSet::new();
@@ -207,6 +253,7 @@ impl<T: Send + 'static> Sandbox<T> {
             policy,
             provided,
             network_hook: None,
+            pooled: false,
         })
     }
 
@@ -328,6 +375,7 @@ impl<T: Send + 'static> Sandbox<T> {
             }
             .into());
         }
+        self.check_declared_sizes(bytes)?;
         let module =
             Module::new(&self.engine, bytes).map_err(|e| Error::InvalidModule(format!("{e:#}")))?;
         self.check_imports(&module)?;
@@ -355,6 +403,7 @@ impl<T: Send + 'static> Sandbox<T> {
             }
             .into());
         }
+        self.check_declared_sizes(bytes)?;
         let artifact =
             crate::isolated::compile(worker, bytes, self.policy.max_wasm_stack_bytes, timeout)?;
         let module = crate::isolated::load(&self.engine, &artifact)?;
@@ -383,6 +432,50 @@ impl<T: Send + 'static> Sandbox<T> {
         let module = crate::isolated::load(&self.engine, &artifact)?;
         self.check_imports(&module)?;
         Ok(GuestModule { module })
+    }
+
+    /// In a pooled sandbox, Wasmtime refuses to compile a module whose
+    /// memories or tables start larger than a pool slot. Report that as the
+    /// violation it would be without the pool (found at instantiation
+    /// there), not as an invalid module. Text modules are not checked.
+    fn check_declared_sizes(&self, bytes: &[u8]) -> Result<(), Error> {
+        if !self.pooled || !bytes.starts_with(b"\0asm") {
+            return Ok(());
+        }
+        let mut memory_bytes: u64 = 0;
+        for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+            // Malformed modules are left to Wasmtime to report.
+            let Ok(payload) = payload else { return Ok(()) };
+            match payload {
+                wasmparser::Payload::MemorySection(r) => {
+                    for m in r.into_iter().flatten() {
+                        let page = 1u64 << m.page_size_log2.unwrap_or(16);
+                        memory_bytes = memory_bytes.saturating_add(m.initial.saturating_mul(page));
+                    }
+                }
+                wasmparser::Payload::TableSection(r) => {
+                    for t in r.into_iter().flatten() {
+                        if t.ty.initial > self.policy.max_table_elements {
+                            return Err(Violation::TableLimit {
+                                limit: self.policy.max_table_elements,
+                                requested: t.ty.initial,
+                            }
+                            .into());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if memory_bytes > self.policy.memory_budget_bytes {
+            return Err(Violation::MemoryBudget {
+                limit: self.policy.memory_budget_bytes,
+                used: 0,
+                requested: memory_bytes,
+            }
+            .into());
+        }
+        Ok(())
     }
 
     fn check_imports(&self, module: &Module) -> Result<(), Violation> {
@@ -486,6 +579,14 @@ impl<T: Send + 'static> Sandbox<T> {
             }),
             Ok(Ok(())) => Outcome::Exited(0),
             Ok(Err(Failure::Entry(msg))) => return Err(Error::Entry(msg)),
+            Ok(Err(Failure::Wasm(err)))
+                if err
+                    .downcast_ref::<wasmtime::PoolConcurrencyLimitError>()
+                    .is_some() =>
+            {
+                // The host's capacity, not anything the guest did.
+                return Err(Error::Setup(format!("{err:#}")));
+            }
             Ok(Err(Failure::Wasm(err))) => {
                 let s = store.data();
                 classify(
@@ -706,6 +807,12 @@ pub(crate) fn classify(
 /// worker given the same limit produces artifacts this engine accepts. The
 /// on-disk cache changes where compiled code comes from, not what it is.
 pub(crate) fn engine_for(max_wasm_stack_bytes: usize, cache: bool) -> Result<Engine, Error> {
+    Engine::new(&config_for(max_wasm_stack_bytes, cache)?).map_err(setup)
+}
+
+/// The configuration behind [`engine_for`]. The allocation strategy may be
+/// changed on top of it: compiled artifacts do not depend on it.
+fn config_for(max_wasm_stack_bytes: usize, cache: bool) -> Result<Config, Error> {
     let mut config = Config::new();
     config
         .consume_fuel(true)
@@ -722,7 +829,7 @@ pub(crate) fn engine_for(max_wasm_stack_bytes: usize, cache: bool) -> Result<Eng
     // Without the feature, `Policy::validate` already refused `compile_cache`.
     #[cfg(not(feature = "cache"))]
     let _ = cache;
-    Engine::new(&config).map_err(setup)
+    Ok(config)
 }
 
 /// Names of every function WASI p1 provides, read from a scratch linker.

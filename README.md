@@ -641,6 +641,41 @@ The per-run cost matters only above tens of thousands of runs per second.
 A fresh compile worker costs 5–13 ms per module; a reused one costs about
 as much as compiling in process.
 
+### Many guests per process: `Sandbox::new_pooled`
+
+`Sandbox::new_pooled(policy, concurrent_runs)` switches Wasmtime to its
+pooling allocator. The pool is sized from the policy: `concurrent_runs`
+slots, each with room for the policy's instances, memories, tables and one
+stack. Memories and tables are reserved once and then reused, zeroed, by
+later runs, instead of being mapped and unmapped on every run. The audit
+suite gives the same results as with the default allocator:
+- A module whose memories or tables start larger than the policy allows is
+  still reported as `MemoryBudget` or `TableLimit`, now at compile time.
+- When all `concurrent_runs` slots are busy, a run fails with
+  `Error::Setup`. It does not wait for a slot, and the guest is not blamed.
+
+The cost is address space: each slot reserves about 4 GiB plus guard pages
+per memory on 64-bit hosts, even when idle. Almost none of that is
+committed.
+
+Measured on Windows, `startup` in `cargo bench --bench overhead` (empty
+module, hostbound 0.1.4):
+
+| Plain Wasmtime | `Sandbox::new` | `Sandbox::new_pooled` |
+|---|---|---|
+| 4.2 µs | 53.6 µs | 52.9 µs |
+
+On Windows the pool barely changes startup. Most of the per-run cost is
+the async fiber stack, and Windows fibers are allocated by the OS, so
+Wasmtime cannot pool them. On Linux the pool reuses fiber stacks as well,
+which is where the startup cost goes (see the breakdown above).
+`.github/workflows/bench.yml` measures it there.
+
+Snapshotting a guest after its initialization (as Wizer does) cuts startup
+further for guests with expensive setup. hostbound does not build snapshots
+itself. A module snapshotted by `wizer` is an ordinary module and runs
+unchanged.
+
 ## Status
 
 `0.1`: Wasmtime 51, MSRV 1.97.

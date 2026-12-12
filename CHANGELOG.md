@@ -43,6 +43,11 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
     verify`). A call with `seed` also returns a trace that `hostbound
     replay` repeats exactly.
 
+- `Sandbox::new_pooled`: Wasmtime's pooling allocator, sized from the
+  policy for a given number of concurrent runs. A full pool is an
+  `Error::Setup`. Oversized initial memories and tables are still reported as
+  `MemoryBudget` and `TableLimit` violations.
+
 ### Fixed
 
 - `memory.grow` and `table.grow` past the memory's or table's own declared
