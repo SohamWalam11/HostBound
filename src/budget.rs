@@ -128,13 +128,24 @@ impl Limiter {
     }
 }
 
+/// Growth past the memory's or table's own maximum fails whatever the
+/// budget says, and the spec gives the guest -1 for it rather than a trap.
+/// Refusing it here keeps it off the budget and out of the violations, so
+/// `memory.grow` and `table.grow` behave as in every other runtime.
+fn beyond(desired: usize, maximum: Option<usize>) -> bool {
+    maximum.is_some_and(|m| desired > m)
+}
+
 impl wasmtime::ResourceLimiter for Limiter {
     fn memory_growing(
         &mut self,
         current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
+        if beyond(desired, maximum) {
+            return Ok(false);
+        }
         let delta = (desired as u64).saturating_sub(current as u64);
         self.charge_growth(delta)
     }
@@ -148,8 +159,11 @@ impl wasmtime::ResourceLimiter for Limiter {
         &mut self,
         current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
+        if beyond(desired, maximum) {
+            return Ok(false);
+        }
         let desired = desired as u64;
         if desired > self.max_table_elements {
             return Err(self.fail(Violation::TableLimit {

@@ -28,6 +28,19 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 - `infer::Capabilities::integrity` and matching notes: whether a module makes
   indirect calls, exports its memory or keeps a stack in linear memory, the
   features that let memory bugs inside the guest change its output.
+- Differential testing: `wasm-hostile generate` (`differential_guest` in
+  the library) writes random, deterministic guests that mix memory and table
+  growth, accesses at the edge of memory, indirect calls, traps and WASI
+  calls. `scoreboard/differential.py` runs them under every runtime on PATH
+  and reports any guest on which the runtimes disagree; the Scoreboard
+  workflow runs 300 of them.
+
+### Fixed
+
+- `memory.grow` and `table.grow` past the memory's or table's own declared
+  maximum now return -1, as the spec says and other runtimes do. They used to
+  stop the guest with a memory budget or table limit violation. Found by the
+  differential guests.
 
 ### Changed
 

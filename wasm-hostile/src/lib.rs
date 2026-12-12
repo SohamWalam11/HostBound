@@ -18,6 +18,10 @@
 //! every guest as a `.wasm` file plus a `manifest.json` for embedders in
 //! other languages.
 //!
+//! [`differential_guest`] generates random guests for differential testing:
+//! any two correct runtimes print the same output for the same guest
+//! (`wasm-hostile generate <dir>`).
+//!
 //! ```
 //! use std::time::Duration;
 //! use wasm_hostile::{audit_with, Observed, Stop};
@@ -39,6 +43,9 @@
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
+
+mod generate;
+pub use generate::differential_guest;
 
 /// Why an embedder stopped a guest. Map your runtime's errors onto these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
