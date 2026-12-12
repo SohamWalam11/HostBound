@@ -88,6 +88,15 @@ pub struct Policy {
     /// run. Not suitable for guests that need real secrets.
     pub deterministic_seed: Option<u64>,
 
+    /// Resolution of the WASI clocks the guest sees, in nanoseconds. With
+    /// `Some(res)` both clocks advance in steps of `res`, at secretly jittered
+    /// moments, so a guest cannot build the fine timer that timing side
+    /// channels (Spectre, cache attacks) need. The default, 100 µs, matches
+    /// what browsers give untrusted scripts. `None` gives the host's full
+    /// precision. Ignored when [`Policy::deterministic_seed`] is set, whose
+    /// virtual clocks leak no host timing at all.
+    pub clock_resolution_ns: Option<u64>,
+
     /// Reuse compiled code across processes through Wasmtime's on-disk
     /// compilation cache, in the user's cache directory (the same cache and trust
     /// model as the `wasmtime` CLI), keyed by module contents and engine
@@ -169,6 +178,7 @@ impl Default for Policy {
             allowed_host_imports: BTreeSet::new(),
             wasi: None,
             deterministic_seed: None,
+            clock_resolution_ns: Some(100_000),
             compile_cache: false,
         }
     }
@@ -251,6 +261,12 @@ impl Policy {
             bad(
                 "compile_cache",
                 "needs hostbound built with the `cache` feature".into(),
+            );
+        }
+        if self.clock_resolution_ns == Some(0) {
+            bad(
+                "clock_resolution_ns",
+                "must be at least 1 (or None for full precision)".into(),
             );
         }
         if self.max_hostcall_bytes == 0 {

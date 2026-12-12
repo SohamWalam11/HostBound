@@ -381,6 +381,21 @@ On the command line:
 hostbound run app.wasm --net 10.0.0.5:443 --net-max-uses 20 --net-per-second 5 --net-log
 ```
 
+## Timing side channels
+
+Spectre and cache attacks time single memory accesses, so they need a timer
+that resolves tens of nanoseconds. A guest here has no threads to build one
+from, which leaves the WASI clocks, and `Policy::clock_resolution_ns` coarsens
+those: by default both clocks step every 100 µs (what browsers give untrusted
+scripts), and each step happens at a secret random point inside its interval,
+which defeats "clock edge" tricks that recover precision from a rounded clock.
+Set it to `None` for the host's full precision.
+
+`hostile::timer_resolution(&sandbox, data)` measures the finest step a guest
+actually sees (`hostbound audit` prints it). Cranelift's Spectre mitigations
+for heap and table accesses are on by default and hostbound never turns them
+off.
+
 ## Reproducible runs
 
 `Policy::deterministic_seed = Some(seed)` replaces WASI's clocks and random
@@ -491,7 +506,7 @@ modules, when those sources don't trust each other.
   - compile time, unless you use `compile_isolated`
   - a worker's memory while compiling: set an OS limit on it
   - Wasmtime bugs, unless you use `run_isolated` (below)
-  - side channels
+  - side channels (made hard, not prevented: see "Timing side channels")
 
   If those matter, add OS isolation (process, seccomp, container, cgroup).
 

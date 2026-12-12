@@ -134,6 +134,7 @@ pub(crate) fn write_policy(w: &mut Writer, p: &Policy) -> Result<(), String> {
         allowed_host_imports,
         wasi,
         deterministic_seed,
+        clock_resolution_ns,
         compile_cache,
     } = p;
     w.u64(*fuel)
@@ -152,7 +153,9 @@ pub(crate) fn write_policy(w: &mut Writer, p: &Policy) -> Result<(), String> {
     for (m, n) in allowed_host_imports {
         w.str(m).str(n);
     }
-    w.opt_u64(*deterministic_seed).bool(*compile_cache);
+    w.opt_u64(*deterministic_seed)
+        .opt_u64(*clock_resolution_ns)
+        .bool(*compile_cache);
     let Some(wasi) = wasi else {
         w.bool(false);
         return Ok(());
@@ -221,6 +224,7 @@ pub(crate) fn read_policy(r: &mut Reader<'_>) -> Result<Policy, String> {
         allowed_host_imports.insert((r.str()?, r.str()?));
     }
     let deterministic_seed = r.opt_u64()?;
+    let clock_resolution_ns = r.opt_u64()?;
     let compile_cache = r.bool()?;
     let wasi = if r.bool()? {
         let args = (0..r.usize()?).map(|_| r.str()).collect::<Result<_, _>>()?;
@@ -272,6 +276,7 @@ pub(crate) fn read_policy(r: &mut Reader<'_>) -> Result<Policy, String> {
         allowed_host_imports,
         wasi,
         deterministic_seed,
+        clock_resolution_ns,
         compile_cache,
     })
 }
@@ -316,6 +321,7 @@ mod tests {
         let mut p = Policy::default();
         p.allow_host_import("host", "log");
         p.deterministic_seed = Some(9);
+        p.clock_resolution_ns = None;
         let w = p.enable_wasi();
         w.args = vec!["a".into(), "b c".into()];
         w.env = vec![("K".into(), "V".into())];

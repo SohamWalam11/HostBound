@@ -150,6 +150,13 @@ property.
   functions. A component is allowed at least 32 core instances, tables and
   memories, because ordinary components are made of several. The byte budget
   still bounds what they allocate.
+- **Timing side channels.** Not prevented, made hard: the WASI clocks step
+  every `clock_resolution_ns` (100 µs by default) at secretly jittered
+  moments, there are no threads to build a counting timer, and Cranelift's
+  Spectre mitigations for heap and table accesses stay on. A guest can still
+  use coarse time over many repetitions, and host functions you add can leak
+  timing (a host function that answers faster for some inputs is a timer).
+  `hostile::timer_resolution` measures the clock a guest sees.
 - **Determinism.** Off by default: clocks and randomness come from the host.
   With `deterministic_seed` they are virtual and seeded. Random bytes are then
   predictable, so do not use it for guests that need secrets.

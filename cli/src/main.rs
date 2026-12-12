@@ -603,6 +603,13 @@ fn audit(policy: Option<&Path>, cves: bool) -> Result<u8, String> {
         println!("{cve}");
         passed &= cve.passed();
     }
+    match hostbound::hostile::timer_resolution(&sandbox, ()) {
+        Ok(Some(d)) => {
+            println!("finest timer a guest can build: {d:?} (timing attacks need ~100 ns)")
+        }
+        Ok(None) => println!("finest timer a guest can build: none"),
+        Err(e) => println!("timer probe failed: {e}"),
+    }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(if passed { 0 } else { 1 })
 }

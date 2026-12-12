@@ -22,6 +22,14 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 - `hostile::cve_guests` and `audit_cves` (`hostbound audit --cves`):
   regression guests for CVE-2023-26489, CVE-2024-51745 and CVE-2025-53901.
   `wasm-hostile` 0.1.1 adds `cve_guests` and `audit_guests_with`.
+- `Policy::clock_resolution_ns`: coarse, jittered WASI clocks against
+  timing side channels. `hostile::timer_resolution` measures the finest timer
+  a guest can build; `hostbound audit` prints it.
+
+### Changed
+
+- WASI clocks step every 100 µs by default (`clock_resolution_ns`). Set it
+  to `None` for the previous full-precision clocks.
 
 ### Changed
 

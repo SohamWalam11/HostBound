@@ -42,6 +42,7 @@
 
 mod boundary;
 mod budget;
+mod clocks;
 mod component;
 mod confine;
 mod deterministic;

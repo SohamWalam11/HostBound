@@ -612,6 +612,8 @@ impl<T: Send + 'static> Sandbox<T> {
 
         if let Some(seed) = self.policy.deterministic_seed {
             crate::deterministic::apply(&mut b, seed);
+        } else if let Some(res) = self.policy.clock_resolution_ns {
+            crate::clocks::apply(&mut b, res);
         }
         Ok((b, max_resources))
     }
