@@ -56,6 +56,8 @@ mod network;
 mod policy;
 #[cfg(feature = "receipts")]
 pub mod receipt;
+#[cfg(any(kani, test))]
+mod proofs;
 mod sandbox;
 mod wire;
 

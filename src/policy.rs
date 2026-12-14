@@ -201,10 +201,10 @@ impl Default for WasiPolicy {
 }
 
 /// Upper bound for [`Policy::timeout_ms`]: one hour.
-const MAX_TIMEOUT_MS: u64 = 60 * 60 * 1000;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 /// Bounds for [`Policy::max_wasm_stack_bytes`].
-const MIN_STACK: usize = 16 * 1024;
-const MAX_STACK: usize = 64 * 1024 * 1024;
+pub(crate) const MIN_STACK: usize = 16 * 1024;
+pub(crate) const MAX_STACK: usize = 64 * 1024 * 1024;
 
 impl Policy {
     /// The strict profile. Same as [`Policy::default`].

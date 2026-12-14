@@ -25,6 +25,10 @@ serde_json = "1"
 base64 = "0.22"
 wat = "1"
 
+[lints.rust]
+# `cargo kani` sets `cfg(kani)` (src/mcp.rs).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [dev-dependencies]
 tempfile = "3"
 serde_json = "1"

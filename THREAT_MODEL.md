@@ -89,6 +89,24 @@ property.
 | Malformed binary | Wasmtime validation | Wasmtime (2) | `malformed-module` |
 | Guest trap crashing the host | Traps are values, not panics | Wasmtime (2) | `unreachable`, `out-of-bounds-load` |
 
+## What is proved
+
+Some invariants are checked with Kani, which considers every possible
+input, not a sample. The harnesses are in `src/proofs.rs` and `cli/src/mcp.rs`;
+`.github/workflows/kani.yml` runs them:
+- The memory budget never goes above its limit or below zero, for any
+  sequence of charges and releases. `peak` stays between current use and the
+  limit.
+- Growth past a memory's or table's own maximum is refused without charging
+  the budget.
+- `Policy::validate` reports a numeric field if and only if its value is out
+  of range, and reports every bad field at once.
+- A limit in an MCP request never raises the server's ceiling.
+
+What is proved is the Rust logic, not Wasmtime or the compiled code.
+Kani does not run on Windows. There, `cargo test` runs the same harnesses
+on random inputs, weighted toward boundary values.
+
 ## Not covered
 
 - **A custom host function that blocks its thread** (synchronous I/O, a lock,

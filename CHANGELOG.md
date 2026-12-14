@@ -48,6 +48,15 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   `Error::Setup`. Oversized initial memories and tables are still reported as
   `MemoryBudget` and `TableLimit` violations.
 
+- Kani proofs (`src/proofs.rs`, `.github/workflows/kani.yml`) for four
+  invariants:
+  - the memory budget never exceeds its limit;
+  - growth past a declared maximum is refused uncharged;
+  - `Policy::validate` reports exactly the bad numeric fields;
+  - MCP requests cannot raise the ceiling's limits.
+
+  The same harnesses run as randomized tests under `cargo test`.
+
 ### Fixed
 
 - `memory.grow` and `table.grow` past the memory's or table's own declared

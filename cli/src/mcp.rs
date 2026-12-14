@@ -130,41 +130,6 @@ impl Server {
         ))
     }
 
-    /// The ceiling policy, lowered by the request's limits.
-    fn request_policy(&self, args: &Value) -> Result<Policy, String> {
-        let mut p = self.ceiling.clone();
-        if let Some(fuel) = u64_arg(args, "fuel")? {
-            p.fuel = p.fuel.min(fuel);
-        }
-        if let Some(t) = u64_arg(args, "timeout_ms")? {
-            p.timeout_ms = p.timeout_ms.min(t.max(1));
-        }
-        if let Some(m) = u64_arg(args, "memory_mib")? {
-            p.memory_budget_bytes = p.memory_budget_bytes.min(m.saturating_mul(1024 * 1024));
-        }
-        if let Some(list) = args.get("args") {
-            let list = list
-                .as_array()
-                .ok_or("`args` must be an array of strings")?
-                .iter()
-                .map(|v| v.as_str().map(str::to_owned))
-                .collect::<Option<Vec<_>>>()
-                .ok_or("`args` must be an array of strings")?;
-            let wasi = p
-                .wasi
-                .as_mut()
-                .ok_or("guest arguments need WASI, which this server's policy disables")?;
-            wasi.args = std::iter::once("guest".to_owned()).chain(list).collect();
-        }
-        if let Some(seed) = u64_arg(args, "seed")? {
-            p.deterministic_seed = Some(seed);
-        }
-        if let Some(grants) = args.get("grants") {
-            narrow(&mut p, grants)?;
-        }
-        Ok(p)
-    }
-
     fn run_wasm(&self, args: &Value) -> Result<Value, String> {
         let bytes = module_bytes(args)?;
         let stdin = args
@@ -173,7 +138,7 @@ impl Server {
             .unwrap_or("")
             .as_bytes()
             .to_vec();
-        let policy = self.request_policy(args)?;
+        let policy = request_policy(&self.ceiling, args)?;
         let entry = args
             .get("entry")
             .and_then(Value::as_str)
@@ -205,6 +170,44 @@ impl Server {
         }
         Ok(result)
     }
+}
+
+/// The ceiling policy, lowered by the request's limits and narrowed by its
+/// grants. Nothing in a request can raise a limit or add a capability.
+fn request_policy(ceiling: &Policy, args: &Value) -> Result<Policy, String> {
+    let mut p = ceiling.clone();
+    p.fuel = lower(p.fuel, u64_arg(args, "fuel")?);
+    p.timeout_ms = lower(p.timeout_ms, u64_arg(args, "timeout_ms")?.map(|t| t.max(1)));
+    p.memory_budget_bytes = lower(
+        p.memory_budget_bytes,
+        u64_arg(args, "memory_mib")?.map(|m| m.saturating_mul(1024 * 1024)),
+    );
+    if let Some(list) = args.get("args") {
+        let list = list
+            .as_array()
+            .ok_or("`args` must be an array of strings")?
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("`args` must be an array of strings")?;
+        let wasi = p
+            .wasi
+            .as_mut()
+            .ok_or("guest arguments need WASI, which this server's policy disables")?;
+        wasi.args = std::iter::once("guest".to_owned()).chain(list).collect();
+    }
+    if let Some(seed) = u64_arg(args, "seed")? {
+        p.deterministic_seed = Some(seed);
+    }
+    if let Some(grants) = args.get("grants") {
+        narrow(&mut p, grants)?;
+    }
+    Ok(p)
+}
+
+/// A request's value for a limit in place of the ceiling's, never higher.
+fn lower(ceiling: u64, requested: Option<u64>) -> u64 {
+    requested.map_or(ceiling, |r| ceiling.min(r))
 }
 
 /// Keeps only the ceiling's capabilities that `grants` names:
@@ -479,6 +482,64 @@ mod tests {
         assert!(w.allow_name_lookup);
     }
 
+    /// Random requests, built from edge values, never get more than the
+    /// ceiling. `lower` itself is proved by the Kani harness below.
+    #[test]
+    fn requests_never_exceed_the_ceiling() {
+        let mut state = 0x5eed_u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let ceiling = ceiling();
+        let edges = [
+            json!(null),
+            json!(0),
+            json!(1),
+            json!(u64::MAX),
+            json!(1u64 << 44),
+        ];
+        let dirs = ["/a", "/b", "/a:ro", "/b:ro"];
+        for _ in 0..5_000 {
+            let mut pick = |xs: &[Value]| xs[(next() % xs.len() as u64) as usize].clone();
+            let mut args = json!({
+                "fuel": pick(&edges),
+                "timeout_ms": pick(&edges),
+                "memory_mib": pick(&edges),
+            });
+            if next() % 2 == 0 {
+                let chosen: Vec<&str> = dirs.iter().copied().filter(|_| next() % 2 == 0).collect();
+                let net: Vec<&str> = if next() % 2 == 0 {
+                    vec!["10.0.0.0/8:443"]
+                } else {
+                    vec![]
+                };
+                args["grants"] = json!({ "dirs": chosen, "network": net });
+            }
+            let p = request_policy(&ceiling, &args).unwrap();
+            assert!(p.fuel <= ceiling.fuel);
+            assert!(p.timeout_ms <= ceiling.timeout_ms && p.timeout_ms >= 1);
+            assert!(p.memory_budget_bytes <= ceiling.memory_budget_bytes);
+            assert_eq!(p.allowed_host_imports, ceiling.allowed_host_imports);
+            assert_eq!(p.max_table_elements, ceiling.max_table_elements);
+            let (w, c) = (p.wasi.as_ref().unwrap(), ceiling.wasi.as_ref().unwrap());
+            for pre in &w.preopens {
+                let from = c
+                    .preopens
+                    .iter()
+                    .find(|x| x.guest_path == pre.guest_path)
+                    .unwrap();
+                assert_eq!(pre.host_path, from.host_path);
+                assert!(pre.read_only >= from.read_only);
+            }
+            assert!(w.network.iter().all(|n| c.network.contains(n)));
+            assert!(!w.allow_name_lookup || c.allow_name_lookup);
+        }
+    }
+
     #[test]
     fn grants_cannot_add_anything() {
         for g in [
@@ -493,5 +554,21 @@ mod tests {
         let mut no_wasi = Policy::default();
         assert!(narrow(&mut no_wasi, &json!({ "dirs": ["/a"] })).is_err());
         assert!(narrow(&mut no_wasi, &json!({})).is_ok());
+    }
+}
+
+/// `cargo kani -p hostbound-cli`: a request's limit never exceeds the
+/// ceiling's, and a request without one keeps the ceiling's.
+#[cfg(kani)]
+mod proofs {
+    #[kani::proof]
+    fn lowering_never_raises() {
+        let (ceiling, requested): (u64, Option<u64>) = (kani::any(), kani::any());
+        let got = super::lower(ceiling, requested);
+        assert!(got <= ceiling);
+        match requested {
+            None => assert_eq!(got, ceiling),
+            Some(r) => assert!(got <= r && (got == r || got == ceiling)),
+        }
     }
 }

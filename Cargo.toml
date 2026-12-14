@@ -63,6 +63,8 @@ harness = false
 # Audited exceptions: loading a compile worker's artifact (src/isolated.rs) and
 # the Windows Job Object calls that confine run workers (src/confine.rs).
 unsafe_code = "deny"
+# `cargo kani` sets `cfg(kani)` (src/proofs.rs).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
