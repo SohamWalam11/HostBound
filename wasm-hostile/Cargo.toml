@@ -1,6 +1,6 @@
 [package]
 name = "wasm-hostile"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Hostile WebAssembly guests that test whether a Wasm embedding contains runaway CPU, memory and table growth, host-side allocation attacks, blocking host calls and sandbox escapes. Runtime-independent."

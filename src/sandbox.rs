@@ -41,16 +41,19 @@ const WASI_P1: &str = "wasi_snapshot_preview1";
 /// [`SandboxState::data_mut`].
 pub struct Sandbox<T: Send + 'static = ()> {
     pub(crate) engine: Engine,
-    linker: Linker<SandboxState<T>>,
+    pub(crate) linker: Linker<SandboxState<T>>,
     /// WASI 0.2 linker for components; `None` when the policy disables WASI.
     pub(crate) component_linker:
         Option<wasmtime::component::Linker<crate::component::ComponentState<T>>>,
     pub(crate) policy: Policy,
     /// `(module, name)` of every function the linker can supply.
-    provided: BTreeSet<(String, String)>,
+    pub(crate) provided: BTreeSet<(String, String)>,
     /// Called for every socket address a component uses (see
     /// [`Sandbox::on_network`]).
     network_hook: Option<crate::network::Hook>,
+    pub(crate) shared_budget: Option<crate::SharedBudget>,
+    /// Built by [`Sandbox::new_pooled`].
+    pooled: bool,
 }
 
 /// A module that passed size, validity and import checks for one sandbox.
@@ -71,7 +74,8 @@ impl GuestModule {
 
 /// Per-run store data. Host functions receive it through `Caller`.
 pub struct SandboxState<T> {
-    wasi: WasiP1Ctx,
+    pub(crate) wasi: WasiP1Ctx,
+    pub(crate) disk: crate::disk_quota::DiskQuota,
     limiter: Limiter,
     max_hostcall_bytes: usize,
     host_violation: Option<Violation>,
@@ -98,18 +102,19 @@ impl<T> SandboxState<T> {
     /// return the error from the host function to stop the guest; the run
     /// then reports [`Violation::MemoryBudget`].
     pub fn charge(&mut self, bytes: u64) -> wasmtime::Result<()> {
-        self.limiter
-            .budget
-            .charge(bytes)
-            .map_err(|v| self.record(v))
+        self.limiter.charge(bytes).map_err(|v| self.record(v))
     }
 
     /// Returns `bytes` earlier charged with [`SandboxState::charge`].
     pub fn release(&mut self, bytes: u64) {
-        self.limiter.budget.release(bytes);
+        self.limiter.release(bytes);
     }
 
-    fn record(&mut self, v: Violation) -> wasmtime::Error {
+    pub(crate) fn max_hostcall_bytes(&self) -> usize {
+        self.max_hostcall_bytes
+    }
+
+    pub(crate) fn record(&mut self, v: Violation) -> wasmtime::Error {
         self.host_violation.get_or_insert_with(|| v.clone());
         wasmtime::Error::new(v)
     }
@@ -118,32 +123,15 @@ impl<T> SandboxState<T> {
 /// Copies `len` bytes at `ptr` out of the guest's exported `memory`.
 ///
 /// Refuses requests larger than the policy's `max_hostcall_bytes` before
-/// allocating, and refuses out-of-bounds ranges. Use this in host functions
-/// instead of reading guest memory by hand.
+/// allocating, and refuses out-of-bounds ranges. Prefer
+/// [`read_guest`](crate::read_guest), which returns the bytes as
+/// [`Tainted`](crate::Tainted) so the host must check them before use.
 pub fn read_guest_bytes<T>(
     caller: &mut Caller<'_, SandboxState<T>>,
     ptr: u32,
     len: u32,
 ) -> wasmtime::Result<Vec<u8>> {
-    let len = len as usize;
-    let limit = caller.data().max_hostcall_bytes;
-    if len > limit {
-        return Err(caller.data_mut().record(Violation::HostcallTooLarge {
-            limit,
-            requested: Some(len),
-        }));
-    }
-    let Some(memory) = caller
-        .get_export("memory")
-        .and_then(wasmtime::Extern::into_memory)
-    else {
-        return Err(wasmtime::Error::msg("guest does not export `memory`"));
-    };
-    let mut buf = vec![0; len];
-    memory
-        .read(&caller, ptr as usize, &mut buf)
-        .map_err(|_| wasmtime::Error::msg("guest pointer out of bounds"))?;
-    Ok(buf)
+    crate::boundary::read_guest(caller, ptr, len).map(crate::Tainted::into_unverified)
 }
 
 /// How a run ended.
@@ -198,14 +186,59 @@ impl<T: Send + 'static> Sandbox<T> {
     /// Validates `policy` and builds the engine and linker.
     pub fn new(policy: Policy) -> Result<Self, Error> {
         policy.validate()?;
+        let config = config_for(policy.max_wasm_stack_bytes, policy.compile_cache)?;
+        Self::with_config(policy, config)
+    }
 
-        let engine = engine_for(policy.max_wasm_stack_bytes, policy.compile_cache)?;
+    /// Like [`Sandbox::new`], but with Wasmtime's pooling allocator sized for
+    /// `concurrent_runs` runs at once, each within `policy`'s limits.
+    ///
+    /// Memories, tables and stacks are reserved once, up front, and reused
+    /// (zeroed) by later runs, so a run starts faster and many can share a
+    /// process; see `benches/overhead.rs`. The cost is address space reserved
+    /// for every slot even while idle (on 64-bit hosts, about 4 GiB plus
+    /// guard pages per memory, nearly all of it never committed).
+    ///
+    /// A run that finds every slot in use fails with [`Error::Setup`] instead
+    /// of waiting; size `concurrent_runs` to the runs you allow at once.
+    pub fn new_pooled(policy: Policy, concurrent_runs: u32) -> Result<Self, Error> {
+        policy.validate()?;
+        if concurrent_runs == 0 {
+            return Err(Error::Setup("`concurrent_runs` must be at least 1".into()));
+        }
+        let mut config = config_for(policy.max_wasm_stack_bytes, policy.compile_cache)?;
+        let n = concurrent_runs;
+        let count = |x: usize| u32::try_from(x).unwrap_or(u32::MAX);
+        let mut pool = wasmtime::PoolingAllocationConfig::default();
+        pool.total_core_instances(n.saturating_mul(count(policy.max_instances)))
+            .total_component_instances(n)
+            .total_memories(n.saturating_mul(count(policy.max_memories)))
+            .total_tables(n.saturating_mul(count(policy.max_tables)))
+            .total_stacks(n)
+            .max_core_instances_per_component(count(policy.max_instances))
+            .max_memories_per_component(count(policy.max_memories))
+            .max_tables_per_component(count(policy.max_tables))
+            .max_memories_per_module(count(policy.max_memories))
+            .max_tables_per_module(count(policy.max_tables))
+            // A memory or table cannot outgrow the budget anyway; larger
+            // ones are refused by the limiter, as without the pool.
+            .max_memory_size(usize::try_from(policy.memory_budget_bytes).unwrap_or(usize::MAX))
+            .table_elements(usize::try_from(policy.max_table_elements).unwrap_or(usize::MAX));
+        config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));
+        let mut sandbox = Self::with_config(policy, config)?;
+        sandbox.pooled = true;
+        Ok(sandbox)
+    }
+
+    fn with_config(policy: Policy, config: Config) -> Result<Self, Error> {
+        let engine = Engine::new(&config).map_err(setup)?;
 
         let mut linker = Linker::new(&engine);
         let mut provided = BTreeSet::new();
         if policy.wasi.is_some() {
             p1::add_to_linker_async(&mut linker, |s: &mut SandboxState<T>| &mut s.wasi)
                 .map_err(setup)?;
+            crate::disk_quota::shadow_p1(&mut linker).map_err(setup)?;
             provided.extend(wasi_p1_functions(&engine)?);
         }
         let component_linker = match policy.wasi {
@@ -220,6 +253,8 @@ impl<T: Send + 'static> Sandbox<T> {
             policy,
             provided,
             network_hook: None,
+            shared_budget: None,
+            pooled: false,
         })
     }
 
@@ -239,6 +274,20 @@ impl<T: Send + 'static> Sandbox<T> {
         hook: impl Fn(&crate::NetworkEvent) -> bool + Send + Sync + 'static,
     ) -> &mut Self {
         self.network_hook = Some(std::sync::Arc::new(hook));
+        self
+    }
+
+    /// Charges every run of this sandbox to `budget` as well as to its own
+    /// [`HostBudget`]. Give the same budget (or clones of it) to several
+    /// sandboxes to bound their runs together, as a cgroup would bound
+    /// processes: N sandboxes with `memory_budget_bytes` each can then take at
+    /// most `budget.limit()` between them, not N times the policy.
+    ///
+    /// [`Sandbox::run_isolated`] reserves the policy's whole
+    /// `memory_budget_bytes` for the run, because the worker's charges cannot
+    /// be seen from this process.
+    pub fn share_budget(&mut self, budget: crate::SharedBudget) -> &mut Self {
+        self.shared_budget = Some(budget);
         self
     }
 
@@ -309,10 +358,12 @@ impl<T: Send + 'static> Sandbox<T> {
     /// Registers a host function. The guest can import it only if the policy
     /// also lists it in `allowed_host_imports`.
     ///
-    /// Host functions run outside the sandbox. Charge any memory they keep
-    /// with [`SandboxState::charge`], read guest memory with
-    /// [`read_guest_bytes`], and never block: the timeout cannot preempt a
-    /// blocking host function.
+    /// Host functions run outside the sandbox. Treat every argument as
+    /// [`Tainted`](crate::Tainted), read guest memory with
+    /// [`read_guest`](crate::read_guest), charge any memory they keep with
+    /// [`SandboxState::charge`], and never block: the timeout cannot preempt a
+    /// blocking host function. [`Sandbox::fuzz_host_fns`] tests them with
+    /// hostile arguments.
     pub fn host_fn<Params, Args>(
         &mut self,
         module: &str,
@@ -339,6 +390,7 @@ impl<T: Send + 'static> Sandbox<T> {
             }
             .into());
         }
+        self.check_declared_sizes(bytes)?;
         let module =
             Module::new(&self.engine, bytes).map_err(|e| Error::InvalidModule(format!("{e:#}")))?;
         self.check_imports(&module)?;
@@ -366,6 +418,7 @@ impl<T: Send + 'static> Sandbox<T> {
             }
             .into());
         }
+        self.check_declared_sizes(bytes)?;
         let artifact =
             crate::isolated::compile(worker, bytes, self.policy.max_wasm_stack_bytes, timeout)?;
         let module = crate::isolated::load(&self.engine, &artifact)?;
@@ -394,6 +447,50 @@ impl<T: Send + 'static> Sandbox<T> {
         let module = crate::isolated::load(&self.engine, &artifact)?;
         self.check_imports(&module)?;
         Ok(GuestModule { module })
+    }
+
+    /// In a pooled sandbox, Wasmtime refuses to compile a module whose
+    /// memories or tables start larger than a pool slot. Report that as the
+    /// violation it would be without the pool (found at instantiation
+    /// there), not as an invalid module. Text modules are not checked.
+    fn check_declared_sizes(&self, bytes: &[u8]) -> Result<(), Error> {
+        if !self.pooled || !bytes.starts_with(b"\0asm") {
+            return Ok(());
+        }
+        let mut memory_bytes: u64 = 0;
+        for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+            // Malformed modules are left to Wasmtime to report.
+            let Ok(payload) = payload else { return Ok(()) };
+            match payload {
+                wasmparser::Payload::MemorySection(r) => {
+                    for m in r.into_iter().flatten() {
+                        let page = 1u64 << m.page_size_log2.unwrap_or(16);
+                        memory_bytes = memory_bytes.saturating_add(m.initial.saturating_mul(page));
+                    }
+                }
+                wasmparser::Payload::TableSection(r) => {
+                    for t in r.into_iter().flatten() {
+                        if t.ty.initial > self.policy.max_table_elements {
+                            return Err(Violation::TableLimit {
+                                limit: self.policy.max_table_elements,
+                                requested: t.ty.initial,
+                            }
+                            .into());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if memory_bytes > self.policy.memory_budget_bytes {
+            return Err(Violation::MemoryBudget {
+                limit: self.policy.memory_budget_bytes,
+                used: 0,
+                requested: memory_bytes,
+            }
+            .into());
+        }
+        Ok(())
     }
 
     fn check_imports(&self, module: &Module) -> Result<(), Violation> {
@@ -480,20 +577,7 @@ impl<T: Send + 'static> Sandbox<T> {
         let stdout = MemoryOutputPipe::new(policy.stdout_limit_bytes);
         let stderr = MemoryOutputPipe::new(policy.stderr_limit_bytes);
         let wasi = self.wasi_ctx(stdin, &stdout, &stderr)?;
-
-        let state = SandboxState {
-            wasi,
-            limiter: Limiter::new(
-                HostBudget::new(policy.memory_budget_bytes),
-                policy.max_table_elements,
-                policy.max_instances,
-                policy.max_tables,
-                policy.max_memories,
-            ),
-            max_hostcall_bytes: policy.max_hostcall_bytes,
-            host_violation: None,
-            data,
-        };
+        let state = self.state(wasi, data);
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limiter);
         let (timeout, start) = arm_store(&mut store, policy)?;
@@ -510,6 +594,14 @@ impl<T: Send + 'static> Sandbox<T> {
             }),
             Ok(Ok(())) => Outcome::Exited(0),
             Ok(Err(Failure::Entry(msg))) => return Err(Error::Entry(msg)),
+            Ok(Err(Failure::Wasm(err)))
+                if err
+                    .downcast_ref::<wasmtime::PoolConcurrencyLimitError>()
+                    .is_some() =>
+            {
+                // The host's capacity, not anything the guest did.
+                return Err(Error::Setup(format!("{err:#}")));
+            }
             Ok(Err(Failure::Wasm(err))) => {
                 let s = store.data();
                 classify(
@@ -537,7 +629,32 @@ impl<T: Send + 'static> Sandbox<T> {
         })
     }
 
-    fn wasi_ctx(
+    /// Fresh store data for one run.
+    pub(crate) fn state(&self, wasi: WasiP1Ctx, data: T) -> SandboxState<T> {
+        let policy = &self.policy;
+        let disk = match &policy.wasi {
+            Some(w) => crate::disk_quota::DiskQuota::new(w.max_bytes_written, w.max_files_created),
+            None => crate::disk_quota::DiskQuota::new(0, 0),
+        };
+        let mut limiter = Limiter::new(
+            HostBudget::new(policy.memory_budget_bytes),
+            policy.max_table_elements,
+            policy.max_instances,
+            policy.max_tables,
+            policy.max_memories,
+        );
+        limiter.shared = self.shared_budget.clone();
+        SandboxState {
+            wasi,
+            disk,
+            limiter,
+            max_hostcall_bytes: policy.max_hostcall_bytes,
+            host_violation: None,
+            data,
+        }
+    }
+
+    pub(crate) fn wasi_ctx(
         &self,
         stdin: &[u8],
         stdout: &MemoryOutputPipe,
@@ -618,6 +735,8 @@ impl<T: Send + 'static> Sandbox<T> {
 
         if let Some(seed) = self.policy.deterministic_seed {
             crate::deterministic::apply(&mut b, seed);
+        } else if let Some(res) = self.policy.clock_resolution_ns {
+            crate::clocks::apply(&mut b, res);
         }
         Ok((b, max_resources))
     }
@@ -710,6 +829,12 @@ pub(crate) fn classify(
 /// worker given the same limit produces artifacts this engine accepts. The
 /// on-disk cache changes where compiled code comes from, not what it is.
 pub(crate) fn engine_for(max_wasm_stack_bytes: usize, cache: bool) -> Result<Engine, Error> {
+    Engine::new(&config_for(max_wasm_stack_bytes, cache)?).map_err(setup)
+}
+
+/// The configuration behind [`engine_for`]. The allocation strategy may be
+/// changed on top of it: compiled artifacts do not depend on it.
+fn config_for(max_wasm_stack_bytes: usize, cache: bool) -> Result<Config, Error> {
     let mut config = Config::new();
     config
         .consume_fuel(true)
@@ -726,7 +851,7 @@ pub(crate) fn engine_for(max_wasm_stack_bytes: usize, cache: bool) -> Result<Eng
     // Without the feature, `Policy::validate` already refused `compile_cache`.
     #[cfg(not(feature = "cache"))]
     let _ = cache;
-    Engine::new(&config).map_err(setup)
+    Ok(config)
 }
 
 /// Names of every function WASI p1 provides, read from a scratch linker.

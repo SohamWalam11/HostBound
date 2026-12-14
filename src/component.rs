@@ -170,16 +170,18 @@ impl<T: Send + 'static> Sandbox<T> {
         let (mut builder, max_resources) = self.wasi_builder(stdin, &stdout, &stderr)?;
         let mut table = ResourceTable::new();
         table.set_max_capacity(max_resources);
+        let mut limiter = Limiter::new(
+            HostBudget::new(policy.memory_budget_bytes),
+            policy.max_table_elements,
+            policy.max_instances.max(COMPONENT_MIN_ITEMS),
+            policy.max_tables.max(COMPONENT_MIN_ITEMS),
+            policy.max_memories.max(COMPONENT_MIN_ITEMS),
+        );
+        limiter.shared = self.shared_budget.clone();
         let state = ComponentState {
             ctx: builder.build(),
             table,
-            limiter: Limiter::new(
-                HostBudget::new(policy.memory_budget_bytes),
-                policy.max_table_elements,
-                policy.max_instances.max(COMPONENT_MIN_ITEMS),
-                policy.max_tables.max(COMPONENT_MIN_ITEMS),
-                policy.max_memories.max(COMPONENT_MIN_ITEMS),
-            ),
+            limiter,
             data,
         };
         let mut store = Store::new(&self.engine, state);

@@ -2,11 +2,14 @@ name: Scoreboard
 
 # Runs the 22 wasm-hostile guests under hostbound, Wasmtime, Wasmer,
 # WasmEdge and wazero with the same limits, and publishes which runtime
-# contained which guest (job summary and the `scoreboard` artifact).
+# contained which guest (job summary and the `scoreboard` artifact). Then
+# does the same for the host resource-isolation attacks of Yu et al. (USENIX
+# Security 2025), a suite we did not design, and runs 300 random differential guests under the same runtimes and reports
+# any guest on which they disagree.
 on:
   workflow_dispatch:
   pull_request:
-    paths: ["scoreboard/**", ".github/workflows/scoreboard.yml"]
+    paths: ["scoreboard/**", "wasm-hostile/src/**", "src/disk_quota.rs", ".github/workflows/scoreboard.yml"]
   schedule:
     - cron: "0 6 1 * *" # monthly, to track new runtime releases
 
@@ -30,6 +33,8 @@ jobs:
           cargo build --release --locked -p hostbound-cli -p wasm-hostile
           echo "$PWD/target/release" >> "$GITHUB_PATH"
           target/release/wasm-hostile export guests
+          target/release/wasm-hostile export resource-guests --suite resource
+          target/release/wasm-hostile export spec-guests --suite spec
 
       - name: Install Wasmtime
         continue-on-error: true
@@ -58,9 +63,41 @@ jobs:
 
       - name: Run the scoreboard
         run: python3 scoreboard/run.py guests out
+      - name: Resource-isolation attacks (Yu et al., USENIX Security 2025)
+        if: always()
+        run: python3 scoreboard/run.py resource-guests out/resource
+      - name: Spec test suite exhaustion cases
+        if: always()
+        run: python3 scoreboard/run.py spec-guests out/spec
+      - name: Real programs (WASI test suite and two interpreters)
+        if: always()
+        run: |
+          git clone -q --depth 1 --filter=blob:none --sparse -b prod/testsuite-base \
+            https://github.com/WebAssembly/wasi-testsuite wasi-testsuite
+          git -C wasi-testsuite sparse-checkout set tests/rust/testsuite/wasm32-wasip1 \
+            tests/c/testsuite/wasm32-wasip1 tests/assemblyscript/testsuite/wasm32-wasip1
+          mkdir -p apps
+          base=https://github.com/vmware-labs/webassembly-language-runtimes/releases/download
+          curl -sSfL -o apps/python.wasm "$base/python%2F3.12.0%2B20231211-040d5a6/python-3.12.0.wasm"
+          curl -sSfL -o apps/ruby.wasm "$base/ruby%2F3.2.2%2B20230714-11be424/ruby-3.2.2-slim.wasm"
+          printf '%s  %s\n' \
+            e5dc5a398b07b54ea8fdb503bf68fb583d533f10ec3f930963e02b9505f7a763 apps/python.wasm \
+            de598f394e398763d2b147e3e51a6eeadf048128598ac4a3f992a97204c192b0 apps/ruby.wasm \
+            | sha256sum -c -
+          python3 scoreboard/real_programs.py wasi-testsuite/tests out/real hostbound wasmtime apps
+      - name: Differential run
+        if: always()
+        run: |
+          wasm-hostile generate diff --count 300
+          python3 scoreboard/differential.py diff out/differential
       - name: Publish
         if: always()
-        run: cat out/SCOREBOARD.md >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          cat out/SCOREBOARD.md >> "$GITHUB_STEP_SUMMARY"
+          { echo; echo "## Resource-isolation attacks"; echo; cat out/resource/SCOREBOARD.md; } >> "$GITHUB_STEP_SUMMARY"
+          { echo; echo "## Spec exhaustion cases"; echo; cat out/spec/SCOREBOARD.md; } >> "$GITHUB_STEP_SUMMARY"
+          { echo; echo "## Real programs"; echo; cat out/real/REAL_PROGRAMS.md; } >> "$GITHUB_STEP_SUMMARY"
+          { echo; echo "## Differential"; echo; cat out/differential/DIFFERENTIAL.md; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

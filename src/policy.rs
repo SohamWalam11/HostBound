@@ -88,6 +88,15 @@ pub struct Policy {
     /// run. Not suitable for guests that need real secrets.
     pub deterministic_seed: Option<u64>,
 
+    /// Resolution of the WASI clocks the guest sees, in nanoseconds. With
+    /// `Some(res)` both clocks advance in steps of `res`, at secretly jittered
+    /// moments, so a guest cannot build the fine timer that timing side
+    /// channels (Spectre, cache attacks) need. The default, 100 µs, matches
+    /// what browsers give untrusted scripts. `None` gives the host's full
+    /// precision. Ignored when [`Policy::deterministic_seed`] is set, whose
+    /// virtual clocks leak no host timing at all.
+    pub clock_resolution_ns: Option<u64>,
+
     /// Reuse compiled code across processes through Wasmtime's on-disk
     /// compilation cache, in the user's cache directory (the same cache and trust
     /// model as the `wasmtime` CLI), keyed by module contents and engine
@@ -122,6 +131,14 @@ pub struct WasiPolicy {
     pub max_random_bytes: u64,
     /// Largest single file read or write buffer the host allocates, in bytes.
     pub max_io_bytes: usize,
+    /// Bytes a WASI preview 1 guest may write to files in its preopens over
+    /// one run, counted as written (rewriting a block counts again). A write
+    /// that would exceed it fails with `EDQUOT`. Stdout and stderr are not
+    /// counted; they have their own limits.
+    pub max_bytes_written: u64,
+    /// Files, directories and links a WASI preview 1 guest may create in its
+    /// preopens over one run. Creating more fails with `EDQUOT`.
+    pub max_files_created: u64,
     /// Network destinations a WASI 0.2 component may use. Empty (the default)
     /// means no network: `wasi:sockets` still links, but every socket
     /// operation fails. Each entry is an address or CIDR block with an optional
@@ -169,6 +186,7 @@ impl Default for Policy {
             allowed_host_imports: BTreeSet::new(),
             wasi: None,
             deterministic_seed: None,
+            clock_resolution_ns: Some(100_000),
             compile_cache: false,
         }
     }
@@ -184,6 +202,8 @@ impl Default for WasiPolicy {
             max_resources: 256,
             max_random_bytes: 64 * 1024,
             max_io_bytes: 64 * 1024,
+            max_bytes_written: 64 * 1024 * 1024,
+            max_files_created: 1_000,
             network: Vec::new(),
             allow_name_lookup: false,
         }
@@ -191,10 +211,10 @@ impl Default for WasiPolicy {
 }
 
 /// Upper bound for [`Policy::timeout_ms`]: one hour.
-const MAX_TIMEOUT_MS: u64 = 60 * 60 * 1000;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 /// Bounds for [`Policy::max_wasm_stack_bytes`].
-const MIN_STACK: usize = 16 * 1024;
-const MAX_STACK: usize = 64 * 1024 * 1024;
+pub(crate) const MIN_STACK: usize = 16 * 1024;
+pub(crate) const MAX_STACK: usize = 64 * 1024 * 1024;
 
 impl Policy {
     /// The strict profile. Same as [`Policy::default`].
@@ -251,6 +271,12 @@ impl Policy {
             bad(
                 "compile_cache",
                 "needs hostbound built with the `cache` feature".into(),
+            );
+        }
+        if self.clock_resolution_ns == Some(0) {
+            bad(
+                "clock_resolution_ns",
+                "must be at least 1 (or None for full precision)".into(),
             );
         }
         if self.max_hostcall_bytes == 0 {

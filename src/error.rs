@@ -84,6 +84,19 @@ pub enum Violation {
         /// Bytes this request needed.
         requested: u64,
     },
+    /// Guest memory growth or host allocations would push the runs sharing
+    /// a [`SharedBudget`](crate::SharedBudget) past its limit.
+    #[error(
+        "shared budget exceeded: {requested} more bytes requested, {used} of {limit} in use by all runs"
+    )]
+    SharedBudget {
+        /// Shared budget size.
+        limit: u64,
+        /// Bytes charged by all runs before this request.
+        used: u64,
+        /// Bytes this request needed.
+        requested: u64,
+    },
     /// A table would exceed `max_table_elements`.
     #[error("table would grow to {requested} elements, limit is {limit}")]
     TableLimit {
@@ -128,6 +141,8 @@ pub enum ViolationKind {
     Timeout,
     /// See [`Violation::MemoryBudget`].
     MemoryBudget,
+    /// See [`Violation::SharedBudget`].
+    SharedBudget,
     /// See [`Violation::TableLimit`].
     TableLimit,
     /// See [`Violation::StackOverflow`].
@@ -148,6 +163,7 @@ impl Violation {
             Self::FuelExhausted { .. } => ViolationKind::FuelExhausted,
             Self::Timeout { .. } => ViolationKind::Timeout,
             Self::MemoryBudget { .. } => ViolationKind::MemoryBudget,
+            Self::SharedBudget { .. } => ViolationKind::SharedBudget,
             Self::TableLimit { .. } => ViolationKind::TableLimit,
             Self::StackOverflow => ViolationKind::StackOverflow,
             Self::ResourceLimit { .. } => ViolationKind::ResourceLimit,

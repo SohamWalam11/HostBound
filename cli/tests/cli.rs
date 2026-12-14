@@ -364,3 +364,155 @@ fn net_flags_log_and_limit_component_sockets() {
         "{stderr}"
     );
 }
+
+#[test]
+fn isolate_runs_the_module_in_a_confined_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = module(&dir, "echo.wasm", ECHO);
+    let mut child = hostbound()
+        .args(["run", "--wasi", "--isolate"])
+        .arg(&m)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"ping").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(out.stdout, b"ping");
+    assert!(err.contains("isolated ("), "{err}");
+}
+
+#[test]
+fn audit_cves_runs_the_regression_guests() {
+    let out = hostbound().args(["audit", "--cves"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("cve-2023-26489-amode") && text.contains("3 of 3 contained"),
+        "{text}"
+    );
+}
+
+/// Sends `requests` to `hostbound mcp <extra>` and returns the replies.
+fn mcp(extra: &[&std::ffi::OsStr], requests: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut child = hostbound()
+        .arg("mcp")
+        .args(extra)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for r in requests {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn mcp_results_carry_receipts_and_replayable_traces() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("mcp.key");
+    let out = hostbound().arg("keygen").arg(&key).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let public = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+
+    let call = |id: u32, args: serde_json::Value| serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"run_wasm","arguments":args}});
+    let replies = mcp(
+        &["--key".as_ref(), key.as_os_str()],
+        &[
+            call(1, serde_json::json!({"wat": CLOCKY, "seed": 5})),
+            call(
+                2,
+                serde_json::json!({"wat": ECHO, "grants": {"dirs": ["/nope"]}}),
+            ),
+        ],
+    );
+    let run = &replies[0]["result"]["structuredContent"];
+    assert_eq!(run["provenance"]["origin"], "untrusted-wasm-guest", "{run}");
+    assert_eq!(run["receipt"]["public_key"], public.as_str());
+    assert_eq!(
+        run["receipt"]["payload"]["module_sha256"],
+        run["provenance"]["module_sha256"]
+    );
+    let refused = &replies[1]["result"];
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(
+        refused["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("/nope")
+    );
+
+    let m = module(&dir, "clocky.wasm", CLOCKY);
+    let receipt = dir.path().join("receipt.json");
+    std::fs::write(&receipt, run["receipt"].to_string()).unwrap();
+    let verified = hostbound()
+        .arg("verify")
+        .arg(&receipt)
+        .args(["--public-key", &public])
+        .arg("--module")
+        .arg(&m)
+        .output()
+        .unwrap();
+    assert_eq!(verified.status.code(), Some(0), "{verified:?}");
+
+    // The seeded run replays exactly, with the same output.
+    let trace = dir.path().join("trace.json");
+    std::fs::write(&trace, run["trace"].to_string()).unwrap();
+    let replay = hostbound()
+        .arg("replay")
+        .arg(&trace)
+        .arg(&m)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(replay.status.code(), Some(0), "{replay:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&replay.stdout),
+        run["stdout"].as_str().unwrap()
+    );
+}
+
+/// Exits with the guest's argument count.
+const ARGC: &str = r#"(module
+  (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (func (export "_start")
+    (drop (call $sizes (i32.const 0) (i32.const 4)))
+    (call $exit (i32.load (i32.const 0)))))"#;
+
+/// argv[0] is the program's name even without guest arguments, as in
+/// Wasmtime; programs that check their argument count expect it (found by
+/// the WASI test suite's `args_sizes_get-no-arguments`).
+#[test]
+fn argv_starts_with_the_program_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = module(&dir, "argc.wasm", ARGC);
+    let none = hostbound()
+        .args(["run", "--wasi"])
+        .arg(&m)
+        .output()
+        .unwrap();
+    assert_eq!(none.status.code(), Some(1), "{none:?}");
+    let two = hostbound()
+        .args(["run"])
+        .arg(&m)
+        .args(["--", "a", "b"])
+        .output()
+        .unwrap();
+    assert_eq!(two.status.code(), Some(3), "{two:?}");
+}

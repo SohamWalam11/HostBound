@@ -23,6 +23,19 @@ fn main() {
     );
     println!("ok: compiled in worker, ran in parent");
 
+    // 1b. The worker's artifacts also load into a pooled sandbox.
+    let pooled: Sandbox = Sandbox::new_pooled(Policy::default(), 2).expect("pooled sandbox");
+    let m = pooled
+        .compile_isolated(&wasm, &exe, Duration::from_secs(30))
+        .expect("isolated compile for the pooled engine");
+    let r = pooled.run(&m, "_start", b"", ()).expect("pooled run");
+    assert!(
+        matches!(&r.outcome, Outcome::Violation(v) if v.kind() == ViolationKind::FuelExhausted),
+        "{:?}",
+        r.outcome
+    );
+    println!("ok: worker artifacts run in a pooled sandbox");
+
     // 2. Import checks still apply to isolated compiles.
     let bad = wat::parse_str(r#"(module (import "env" "x" (func)))"#).unwrap();
     let err = sandbox
