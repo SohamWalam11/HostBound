@@ -87,3 +87,37 @@ fn resource_isolation_attacks_are_contained() {
     println!("{report}");
     assert!(report.passed(), "{report}");
 }
+
+/// Every `assert_exhaustion` case of the WebAssembly spec test suite.
+#[test]
+fn spec_exhaustion_cases_are_contained() {
+    let dir = tempfile::tempdir().unwrap();
+    for policy in [Policy::default(), wasi_policy(dir.path())] {
+        let sandbox: Sandbox = Sandbox::new(policy).unwrap();
+        let report = hostile::audit_guests(&sandbox, hostile::spec_guests(), || ());
+        println!("{report}");
+        assert!(report.passed(), "{report}");
+        assert_eq!(report.findings.len(), 7);
+    }
+}
+
+/// The device-read guest's opens are well formed: with a `dev/random` inside
+/// the preopen it reports success (so its refusals above are real refusals).
+#[test]
+fn the_device_read_guest_reports_a_reachable_device() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("dev")).unwrap();
+    std::fs::write(dir.path().join("dev").join("random"), b"x").unwrap();
+    let g = hostile::resource_guests()
+        .iter()
+        .find(|g| g.id == "device-read")
+        .unwrap();
+    let sandbox: Sandbox = Sandbox::new(wasi_policy(dir.path())).unwrap();
+    let m = sandbox.compile(&g.bytes()).unwrap();
+    let r = sandbox.run(&m, "_start", b"", ()).unwrap();
+    assert!(
+        matches!(r.outcome, hostbound::Outcome::Exited(1)),
+        "{:?}",
+        r.outcome
+    );
+}

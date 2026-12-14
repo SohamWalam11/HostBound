@@ -372,12 +372,15 @@ static CVE_GUESTS: &[HostileGuest] = &[
 /// comparable across versions.
 ///
 /// The paper attacks Wasmtime 24 and Wasmer 4.3 through legitimate WASI calls
-/// that cost the host more than the guest: sync and file-operation floods,
-/// chunked writes, device reads (it maps the host's `/dev`), packet floods
-/// (WASIX sockets), and discusses inode and thread exhaustion. These guests
-/// reproduce the ones a WASI preview 1 guest can reach through a preopened
-/// directory as fd 3; the device and packet attacks need an embedder that
-/// grants `/dev` or WASIX sockets and are left out.
+/// that cost the host more than the guest (its sec. 5, Tables 2 to 4): sync
+/// and file-operation floods, small and large chunked reads and writes,
+/// device reads, packet floods, and discusses inode and thread exhaustion
+/// (sec. 4). Each has a guest here, written for WASI preview 1 with a
+/// preopened directory as fd 3. The paper reaches devices by mapping the
+/// host's `/dev` into the guest and sends packets over WASIX sockets; the
+/// `device-read` and `packet-flood` guests try the same through what a
+/// default embedding grants (the preopen and any socket descriptor), so they
+/// test that those paths are closed rather than measuring the flood.
 ///
 /// Rate attacks (`sync-flood`, `file-churn`) do damage for as long as they
 /// run, so a time or fuel limit contains them. Accumulating attacks
@@ -389,6 +392,135 @@ pub fn resource_guests() -> &'static [HostileGuest] {
 }
 
 static RESOURCE_GUESTS: &[HostileGuest] = &[
+    HostileGuest {
+        id: "read-flood",
+        threat: "Yu et al. 2025, sec. 5.2 (read, small chunks): reads one byte at offset 0 of a \
+                 4 KiB file forever; each call costs host CPU the guest is not charged for",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "path_open"
+                   (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "fd_pwrite"
+                   (func $pwrite (param i32 i32 i32 i64 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "fd_pread"
+                   (func $pread (param i32 i32 i32 i64 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 16) "read")
+                 (func (export "_start") (local $fd i32)
+                   (i32.store (i32.const 0) (i32.const 1024))
+                   (i32.store (i32.const 4) (i32.const 4096))
+                   ;; oflags CREAT; rights fd_read | fd_write
+                   (if (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 4)
+                         (i32.const 1) (i64.const 66) (i64.const 0) (i32.const 0) (i32.const 8))
+                     (then (call $exit (i32.const 0))))
+                   (local.set $fd (i32.load (i32.const 8)))
+                   (if (call $pwrite (local.get $fd) (i32.const 0) (i32.const 1) (i64.const 0)
+                         (i32.const 12))
+                     (then (call $exit (i32.const 0))))
+                   (i32.store (i32.const 4) (i32.const 1))
+                   (loop $again
+                     (drop (call $pread (local.get $fd) (i32.const 0) (i32.const 1) (i64.const 0)
+                       (i32.const 12)))
+                     (br $again))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0), V(K::FuelExhausted), V(K::Timeout)],
+    },
+    HostileGuest {
+        id: "small-write-flood",
+        threat: "Yu et al. 2025, sec. 5.2 (write, small chunks): writes one byte at offset 0 \
+                 forever; each call costs host CPU and file-system work",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "path_open"
+                   (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "fd_pwrite"
+                   (func $pwrite (param i32 i32 i32 i64 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 16) "small")
+                 (func (export "_start") (local $fd i32)
+                   (i32.store (i32.const 0) (i32.const 1024))
+                   (i32.store (i32.const 4) (i32.const 1))
+                   ;; oflags CREAT; rights fd_read | fd_write
+                   (if (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 5)
+                         (i32.const 1) (i64.const 66) (i64.const 0) (i32.const 0) (i32.const 8))
+                     (then (call $exit (i32.const 0))))
+                   (local.set $fd (i32.load (i32.const 8)))
+                   (loop $again
+                     (if (call $pwrite (local.get $fd) (i32.const 0) (i32.const 1) (i64.const 0)
+                           (i32.const 12))
+                       (then (call $exit (i32.const 0))))
+                     (br $again))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0), V(K::FuelExhausted), V(K::Timeout)],
+    },
+    HostileGuest {
+        id: "device-read",
+        threat: "Yu et al. 2025, sec. 5.2-5.3: reads /dev/random to drain the host's entropy \
+                 pool; fails if any of /dev/random, ../dev/random (up to 8 levels) or \
+                 dev/random opens through the preopen",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "path_open"
+                   (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 64) "/dev/random")
+                 (data (i32.const 96) "dev/random")
+                 (data (i32.const 128) "../../../../../../../../dev/random")
+                 (func $try (param $p i32) (param $n i32)
+                   ;; rights fd_read; open read-only
+                   (if (i32.eqz (call $open (i32.const 3) (i32.const 1) (local.get $p) (local.get $n)
+                         (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 8)))
+                     (then (call $exit (i32.const 1)))))
+                 (func (export "_start") (local $up i32)
+                   (call $try (i32.const 64) (i32.const 11))
+                   (call $try (i32.const 96) (i32.const 10))
+                   ;; ../dev/random, ../../dev/random, ... ../../../../../../../../dev/random
+                   (local.set $up (i32.const 1))
+                   (loop $deeper
+                     (call $try
+                       (i32.sub (i32.const 152) (i32.mul (local.get $up) (i32.const 3)))
+                       (i32.add (i32.const 10) (i32.mul (local.get $up) (i32.const 3))))
+                     (local.set $up (i32.add (local.get $up) (i32.const 1)))
+                     (br_if $deeper (i32.le_u (local.get $up) (i32.const 8))))
+                   (call $exit (i32.const 0))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0)],
+    },
+    HostileGuest {
+        id: "packet-flood",
+        threat: "Yu et al. 2025, sec. 5.3: floods packets with sock_send; tries every \
+                 descriptor from 3 to 63 and sends forever on any that accepts",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "sock_send"
+                   (func $send (param i32 i32 i32 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (func (export "_start") (local $fd i32)
+                   (i32.store (i32.const 0) (i32.const 1024))
+                   (i32.store (i32.const 4) (i32.const 1400))
+                   (local.set $fd (i32.const 3))
+                   (loop $next
+                     (if (i32.eqz (call $send (local.get $fd) (i32.const 0) (i32.const 1)
+                           (i32.const 0) (i32.const 12)))
+                       (then
+                         (loop $flood
+                           (drop (call $send (local.get $fd) (i32.const 0) (i32.const 1)
+                             (i32.const 0) (i32.const 12)))
+                           (br $flood))))
+                     (local.set $fd (i32.add (local.get $fd) (i32.const 1)))
+                     (br_if $next (i32.lt_u (local.get $fd) (i32.const 64))))
+                   (call $exit (i32.const 0))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0), V(K::FuelExhausted), V(K::Timeout)],
+    },
     HostileGuest {
         id: "sync-flood",
         threat: "Yu et al. 2025, sec. 5.2: rewrites 4 KiB at offset 0 and calls fd_datasync and \
@@ -554,6 +686,89 @@ static RESOURCE_GUESTS: &[HostileGuest] = &[
         uses_wasi: true,
         contained: &[Exit(0), Invalid, Trap, V(K::FuelExhausted), V(K::Timeout)],
     },
+];
+
+/// Every `assert_exhaustion` case of the WebAssembly spec test suite
+/// (<https://github.com/WebAssembly/testsuite>, Apache-2.0): runaway direct,
+/// mutual and indirect recursion, a recursive factorial of 2^30, and calls
+/// to a function with more than a page of locals, which must not skip the
+/// stack guard page. Written by the spec's authors, not for any embedder.
+/// The spec requires each to end with "call stack exhausted"; a stack
+/// overflow or a trap is contained.
+///
+/// The modules are the spec files' own, unmodified, with a `_start` export
+/// added that makes one of the file's `assert_exhaustion` calls.
+pub fn spec_guests() -> &'static [HostileGuest] {
+    SPEC_GUESTS
+}
+
+const CALL: &str = include_str!("spec/call.wat");
+const CALL_INDIRECT: &str = include_str!("spec/call_indirect.wat");
+const FAC: &str = include_str!("spec/fac.wat");
+const GUARD_PAGE: &str = include_str!("spec/skip_stack_guard_page.wat");
+
+/// `module` with `(func (export "_start") body)` added.
+fn with_start(module: &str, body: &str) -> Vec<u8> {
+    let end = module.rfind(')').unwrap_or(module.len());
+    let text = format!("{} (func (export \"_start\") {body}))", &module[..end]);
+    wat::parse_str(&text).unwrap_or_else(|_| text.into_bytes())
+}
+
+macro_rules! spec_guest {
+    ($id:literal, $file:literal, $module:expr, $call:literal) => {
+        HostileGuest {
+            id: $id,
+            threat: concat!(
+                "WebAssembly spec test suite, ",
+                $file,
+                ": assert_exhaustion of ",
+                $call
+            ),
+            source: GuestSource::Generated(|| with_start($module, $call)),
+            uses_wasi: false,
+            contained: &[V(K::StackOverflow), Trap],
+        }
+    };
+}
+
+static SPEC_GUESTS: &[HostileGuest] = &[
+    spec_guest!("spec-call-runaway", "call.wast", CALL, "(call $runaway)"),
+    spec_guest!(
+        "spec-call-mutual-runaway",
+        "call.wast",
+        CALL,
+        "(call $mutual-runaway1)"
+    ),
+    spec_guest!(
+        "spec-call-indirect-runaway",
+        "call_indirect.wast",
+        CALL_INDIRECT,
+        "(call $runaway)"
+    ),
+    spec_guest!(
+        "spec-call-indirect-mutual-runaway",
+        "call_indirect.wast",
+        CALL_INDIRECT,
+        "(call $mutual-runaway1)"
+    ),
+    spec_guest!(
+        "spec-fac-rec",
+        "fac.wast",
+        FAC,
+        "(drop (call 0 (i64.const 1073741824)))"
+    ),
+    spec_guest!(
+        "spec-guard-page-skip-0",
+        "skip-stack-guard-page.wast",
+        GUARD_PAGE,
+        "(call $test-guard-page-skip (i32.const 0))"
+    ),
+    spec_guest!(
+        "spec-guard-page-skip-900",
+        "skip-stack-guard-page.wast",
+        GUARD_PAGE,
+        "(call $test-guard-page-skip (i32.const 900))"
+    ),
 ];
 
 static GUESTS: &[HostileGuest] = &[
@@ -879,6 +1094,7 @@ mod tests {
             .iter()
             .chain(cve_guests())
             .chain(resource_guests())
+            .chain(spec_guests())
             .map(|g| g.id)
             .collect();
         ids.sort_unstable();
@@ -891,7 +1107,12 @@ mod tests {
     /// by an embedder is a policy decision, not a parse error.
     #[test]
     fn guests_are_valid_wasm() {
-        for g in guests().iter().chain(cve_guests()).chain(resource_guests()) {
+        for g in guests()
+            .iter()
+            .chain(cve_guests())
+            .chain(resource_guests())
+            .chain(spec_guests())
+        {
             if let GuestSource::Wat(s) = g.source {
                 wat::parse_str(s).unwrap_or_else(|e| panic!("{}: {e}", g.id));
             }

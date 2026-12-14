@@ -1,7 +1,7 @@
 //! `wasm-hostile`: export the hostile guests for embedders outside Rust.
 //!
 //! ```text
-//! wasm-hostile export <dir> [--suite main|cves|resource]
+//! wasm-hostile export <dir> [--suite main|cves|resource|spec]
 //!                             write <id>.wasm for every guest of a suite
 //!                             (default: main) and manifest.json
 //! wasm-hostile list           print the guests and what each attacks
@@ -12,7 +12,9 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use wasm_hostile::{Expect, HostileGuest, cve_guests, differential_guest, guests, resource_guests};
+use wasm_hostile::{
+    Expect, HostileGuest, cve_guests, differential_guest, guests, resource_guests, spec_guests,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -54,7 +56,7 @@ fn main() -> ExitCode {
         },
         _ => {
             eprintln!(
-                "usage: wasm-hostile export <dir> [--suite main|cves|resource] | wasm-hostile list |                  wasm-hostile generate <dir> [--seed S] [--count N]"
+                "usage: wasm-hostile export <dir> [--suite main|cves|resource|spec] | wasm-hostile list |                  wasm-hostile generate <dir> [--seed S] [--count N]"
             );
             ExitCode::from(2)
         }
@@ -70,12 +72,13 @@ fn expect_json(e: Expect) -> serde_json::Value {
     }
 }
 
-/// `--suite main|cves|resource` (default main).
+/// `--suite main|cves|resource|spec` (default main).
 fn suite_arg(rest: &[&str]) -> Result<&'static [HostileGuest], String> {
     match rest {
         [] | ["--suite", "main"] => Ok(guests()),
         ["--suite", "cves"] => Ok(cve_guests()),
         ["--suite", "resource"] => Ok(resource_guests()),
+        ["--suite", "spec"] => Ok(spec_guests()),
         _ => Err(format!("unknown arguments: {}", rest.join(" "))),
     }
 }

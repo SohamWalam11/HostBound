@@ -9,7 +9,7 @@ name: Scoreboard
 on:
   workflow_dispatch:
   pull_request:
-    paths: ["scoreboard/**", "wasm-hostile/src/generate.rs", ".github/workflows/scoreboard.yml"]
+    paths: ["scoreboard/**", "wasm-hostile/src/**", ".github/workflows/scoreboard.yml"]
   schedule:
     - cron: "0 6 1 * *" # monthly, to track new runtime releases
 
@@ -34,6 +34,7 @@ jobs:
           echo "$PWD/target/release" >> "$GITHUB_PATH"
           target/release/wasm-hostile export guests
           target/release/wasm-hostile export resource-guests --suite resource
+          target/release/wasm-hostile export spec-guests --suite spec
 
       - name: Install Wasmtime
         continue-on-error: true
@@ -65,6 +66,9 @@ jobs:
       - name: Resource-isolation attacks (Yu et al., USENIX Security 2025)
         if: always()
         run: python3 scoreboard/run.py resource-guests out/resource
+      - name: Spec test suite exhaustion cases
+        if: always()
+        run: python3 scoreboard/run.py spec-guests out/spec
       - name: Differential run
         if: always()
         run: |
@@ -75,6 +79,7 @@ jobs:
         run: |
           cat out/SCOREBOARD.md >> "$GITHUB_STEP_SUMMARY"
           { echo; echo "## Resource-isolation attacks"; echo; cat out/resource/SCOREBOARD.md; } >> "$GITHUB_STEP_SUMMARY"
+          { echo; echo "## Spec exhaustion cases"; echo; cat out/spec/SCOREBOARD.md; } >> "$GITHUB_STEP_SUMMARY"
           { echo; echo "## Differential"; echo; cat out/differential/DIFFERENTIAL.md; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()

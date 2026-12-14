@@ -24,8 +24,14 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   `wasm-hostile` 0.1.1 adds `cve_guests` and `audit_guests_with`.
 - `hostile::resource_guests` (`hostbound audit --resource`,
   `wasm-hostile export <dir> --suite resource`): the host resource-isolation
-  attacks of Yu et al. (USENIX Security 2025). hostbound contains all 5 under
-  the default policy. The Scoreboard runs them under every runtime.
+  attacks of Yu et al. (USENIX Security 2025), one guest per attack of the
+  paper's evaluation (sync, file-operation, read and write floods, disk and
+  inode exhaustion, device reads, packet floods, thread spawning). hostbound
+  contains all 9 under the default policy.
+- `hostile::spec_guests` (`hostbound audit --spec`, `--suite spec`): every
+  `assert_exhaustion` case of the WebAssembly spec test suite (Apache-2.0,
+  vendored unmodified). hostbound contains all 7. The Scoreboard runs both
+  suites under every runtime.
 - `SharedBudget` and `Sandbox::share_budget`: one byte budget for the runs
   of many sandboxes together, as a cgroup bounds processes. Runs that would
   exceed it stop with `Violation::SharedBudget`; every run returns what it

@@ -68,6 +68,10 @@ enum Command {
         /// exhaustion, thread spawning.
         #[arg(long)]
         resource: bool,
+        /// Also run every `assert_exhaustion` case of the WebAssembly spec
+        /// test suite (runaway recursion, stack guard pages).
+        #[arg(long)]
+        spec: bool,
     },
     /// Print the default policy as TOML, as a starting point for `--policy`.
     Policy,
@@ -210,7 +214,8 @@ fn main() -> ExitCode {
             policy,
             cves,
             resource,
-        } => audit(policy.as_deref(), cves, resource),
+            spec,
+        } => audit(policy.as_deref(), cves, resource, spec),
         Command::Policy => print_policy(),
         Command::Infer { module } => infer_policy(&module),
         Command::Diff { old, new, strict } => diff(&old, &new, strict),
@@ -593,7 +598,7 @@ fn finish_isolated(r: &hostbound::IsolatedReport) -> u8 {
     code
 }
 
-fn audit(policy: Option<&Path>, cves: bool, resource: bool) -> Result<u8, String> {
+fn audit(policy: Option<&Path>, cves: bool, resource: bool, spec: bool) -> Result<u8, String> {
     let dir = std::env::temp_dir().join(format!("hostbound-audit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let policy = match policy {
@@ -612,8 +617,12 @@ fn audit(policy: Option<&Path>, cves: bool, resource: bool) -> Result<u8, String
     let report = hostbound::hostile::audit(&sandbox, || ());
     println!("{report}");
     let mut passed = report.passed();
-    use hostbound::hostile::{audit_guests, cve_guests, resource_guests};
-    for (wanted, suite) in [(cves, cve_guests()), (resource, resource_guests())] {
+    use hostbound::hostile::{audit_guests, cve_guests, resource_guests, spec_guests};
+    for (wanted, suite) in [
+        (cves, cve_guests()),
+        (resource, resource_guests()),
+        (spec, spec_guests()),
+    ] {
         if wanted {
             let extra = audit_guests(&sandbox, suite, || ());
             println!("{extra}");

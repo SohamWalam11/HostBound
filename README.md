@@ -575,13 +575,24 @@ vulnerabilities: CVE-2023-26489 (a 35-bit address on x86_64), CVE-2024-51745
 `hostile::resource_guests()` (or `hostbound audit --resource`) are the host
 resource-isolation attacks of Yu et al., *Exploring and Exploiting the
 Resource Isolation Attack Surface of WebAssembly Containers* (USENIX Security
-2025), a suite written by others: `sync-flood`, `file-churn`, `inode-flood`,
-`disk-fill` and `thread-spawn-flood`. hostbound contains all five under the
-default policy. The timeout stops `sync-flood`. The thread guest is refused
-because shared memories are not compiled in. `disk-fill`, `inode-flood` and
-`file-churn` hit the disk quotas below. Without the quotas, `disk-fill`
-wrote 1 GiB in 2.7 s and `inode-flood` left 4,933 files before the 5 s
-timeout. The Scoreboard runs these guests under every runtime too.
+2025), a suite written by others. There is one guest per attack in the
+paper's evaluation (its Tables 2 to 4) and discussion: `sync-flood`,
+`file-churn`, `read-flood`, `small-write-flood`, `disk-fill`, `inode-flood`,
+`device-read`, `packet-flood` and `thread-spawn-flood`. hostbound contains
+all nine under the default policy:
+- the timeout stops the sync, read and small-write floods;
+- the disk quotas below stop `disk-fill`, `inode-flood` and `file-churn`
+  (without them, `disk-fill` wrote 1 GiB in 2.7 s and `inode-flood` left
+  4,933 files before the 5 s timeout);
+- no device or socket is reachable through a preopen;
+- the thread guest is refused because shared memories are not compiled in.
+
+`hostile::spec_guests()` (or `hostbound audit --spec`) are every
+`assert_exhaustion` case of the WebAssembly spec test suite: runaway direct,
+mutual and indirect recursion, a recursive factorial of 2^30, and functions
+with more than a page of locals that must not skip the stack guard page.
+hostbound stops all seven with `StackOverflow`. The Scoreboard runs both
+suites under every runtime.
 
 **Disk quotas.** A timeout bounds how long a guest runs, not what it leaves
 on disk. `wasi.max_bytes_written` (64 MiB by default) and
