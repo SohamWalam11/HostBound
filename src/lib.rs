@@ -46,6 +46,7 @@ mod clocks;
 mod component;
 mod confine;
 mod deterministic;
+mod disk_quota;
 mod error;
 pub mod hostfuzz;
 pub mod hostile;

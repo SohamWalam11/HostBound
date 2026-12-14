@@ -28,6 +28,8 @@ wasmparser = { version = "0.263", default-features = false, features = ["std", "
 tokio = { version = "1.51", default-features = false, features = ["rt", "time", "net"] }
 wasmtime = { version = "51", default-features = false, features = ["async", "cranelift", "runtime", "std", "wat", "parallel-compilation", "pooling-allocator"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p1", "p2"] }
+# The guest-memory types of wasmtime-wasi's preview 1 functions (disk quotas).
+wiggle = { version = "=51.0.0", default-features = false, features = ["wasmtime"] }
 
 [features]
 default = []

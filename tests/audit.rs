@@ -74,23 +74,16 @@ fn the_device_name_guest_can_open_ordinary_files() {
 }
 
 /// The host resource-isolation attacks of Yu et al. (USENIX Security 2025),
-/// under the default 5 s timeout.
-///
-/// Known gap: hostbound bounds how long a guest runs, not how many bytes it
-/// writes to a writable preopen, so `disk-fill` writes its 1 GiB before the
-/// timeout (2.7 s on a Windows laptop). The rate attacks and `inode-flood`
-/// are stopped by the timeout; the thread guest is refused at compile time.
+/// under the default 5 s timeout. The floods are stopped by the timeout;
+/// `disk-fill` and `inode-flood` by the disk quotas, which outlast it; the
+/// thread guest is refused at compile time.
 #[test]
-fn resource_isolation_attacks() {
+fn resource_isolation_attacks_are_contained() {
     let dir = tempfile::tempdir().unwrap();
     let mut policy = wasi_policy(dir.path());
     policy.timeout_ms = Policy::default().timeout_ms;
     let sandbox: Sandbox = Sandbox::new(policy).unwrap();
     let report = hostile::audit_guests(&sandbox, hostile::resource_guests(), || ());
     println!("{report}");
-    let failed: Vec<_> = report.failures().map(|f| f.id).collect();
-    assert!(
-        failed.iter().all(|id| *id == "disk-fill"),
-        "unexpected failures: {report}"
-    );
+    assert!(report.passed(), "{report}");
 }

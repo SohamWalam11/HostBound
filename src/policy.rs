@@ -131,6 +131,14 @@ pub struct WasiPolicy {
     pub max_random_bytes: u64,
     /// Largest single file read or write buffer the host allocates, in bytes.
     pub max_io_bytes: usize,
+    /// Bytes a WASI preview 1 guest may write to files in its preopens over
+    /// one run, counted as written (rewriting a block counts again). A write
+    /// that would exceed it fails with `EDQUOT`. Stdout and stderr are not
+    /// counted; they have their own limits.
+    pub max_bytes_written: u64,
+    /// Files, directories and links a WASI preview 1 guest may create in its
+    /// preopens over one run. Creating more fails with `EDQUOT`.
+    pub max_files_created: u64,
     /// Network destinations a WASI 0.2 component may use. Empty (the default)
     /// means no network: `wasi:sockets` still links, but every socket
     /// operation fails. Each entry is an address or CIDR block with an optional
@@ -194,6 +202,8 @@ impl Default for WasiPolicy {
             max_resources: 256,
             max_random_bytes: 64 * 1024,
             max_io_bytes: 64 * 1024,
+            max_bytes_written: 64 * 1024 * 1024,
+            max_files_created: 1_000,
             network: Vec::new(),
             allow_name_lookup: false,
         }

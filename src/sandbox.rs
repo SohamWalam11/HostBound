@@ -73,7 +73,8 @@ impl GuestModule {
 
 /// Per-run store data. Host functions receive it through `Caller`.
 pub struct SandboxState<T> {
-    wasi: WasiP1Ctx,
+    pub(crate) wasi: WasiP1Ctx,
+    pub(crate) disk: crate::disk_quota::DiskQuota,
     limiter: Limiter,
     max_hostcall_bytes: usize,
     host_violation: Option<Violation>,
@@ -239,6 +240,7 @@ impl<T: Send + 'static> Sandbox<T> {
         if policy.wasi.is_some() {
             p1::add_to_linker_async(&mut linker, |s: &mut SandboxState<T>| &mut s.wasi)
                 .map_err(setup)?;
+            crate::disk_quota::shadow_p1(&mut linker).map_err(setup)?;
             provided.extend(wasi_p1_functions(&engine)?);
         }
         let component_linker = match policy.wasi {
@@ -617,8 +619,13 @@ impl<T: Send + 'static> Sandbox<T> {
     /// Fresh store data for one run.
     pub(crate) fn state(&self, wasi: WasiP1Ctx, data: T) -> SandboxState<T> {
         let policy = &self.policy;
+        let disk = match &policy.wasi {
+            Some(w) => crate::disk_quota::DiskQuota::new(w.max_bytes_written, w.max_files_created),
+            None => crate::disk_quota::DiskQuota::new(0, 0),
+        };
         SandboxState {
             wasi,
+            disk,
             limiter: Limiter::new(
                 HostBudget::new(policy.memory_budget_bytes),
                 policy.max_table_elements,

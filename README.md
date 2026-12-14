@@ -571,13 +571,22 @@ vulnerabilities: CVE-2023-26489 (a 35-bit address on x86_64), CVE-2024-51745
 resource-isolation attacks of Yu et al., *Exploring and Exploiting the
 Resource Isolation Attack Surface of WebAssembly Containers* (USENIX Security
 2025), a suite written by others: `sync-flood`, `file-churn`, `inode-flood`,
-`disk-fill` and `thread-spawn-flood`. Under the default policy hostbound
-contains four. The timeout stops the floods (`inode-flood` left 4,933 files
-in 5 s), and the thread guest is refused because shared memories are not
-compiled in. **`disk-fill` is not contained:** hostbound limits time, not
-bytes written to a writable preopen, and the guest wrote 1 GiB in 2.7 s.
-Grant writable directories only on a file system with a quota, or keep the
-timeout short. The Scoreboard runs these guests under every runtime too.
+`disk-fill` and `thread-spawn-flood`. hostbound contains all five under the
+default policy. The timeout stops `sync-flood`. The thread guest is refused
+because shared memories are not compiled in. `disk-fill`, `inode-flood` and
+`file-churn` hit the disk quotas below. Without the quotas, `disk-fill`
+wrote 1 GiB in 2.7 s and `inode-flood` left 4,933 files before the 5 s
+timeout. The Scoreboard runs these guests under every runtime too.
+
+**Disk quotas.** A timeout bounds how long a guest runs, not what it leaves
+on disk. `wasi.max_bytes_written` (64 MiB by default) and
+`wasi.max_files_created` (1,000) cap what a WASI preview 1 guest may write to
+and create in its preopens over one run. A write or create that would go over
+does nothing and returns `EDQUOT`, as on a full disk. Bytes count as written,
+not as net size, and every file created counts even if it is later removed.
+Stdout and stderr have their own limits. WASI 0.2 components are not covered
+yet: give a component a writable directory only on a file system with its own
+quota.
 - **Randomized testing:** `tests/random_guests.rs` generates valid modules
   with `wasm-smith` and checks the budget and timeout hold for every one. 400
   cases passed; CI runs 60.

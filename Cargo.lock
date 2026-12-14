@@ -933,6 +933,7 @@ dependencies = [
  "wasmtime",
  "wasmtime-wasi",
  "wat",
+ "wiggle",
  "windows-sys",
 ]
 

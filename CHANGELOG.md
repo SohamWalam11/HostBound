@@ -24,9 +24,13 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   `wasm-hostile` 0.1.1 adds `cve_guests` and `audit_guests_with`.
 - `hostile::resource_guests` (`hostbound audit --resource`,
   `wasm-hostile export <dir> --suite resource`): the host resource-isolation
-  attacks of Yu et al. (USENIX Security 2025). hostbound contains 4 of 5 under
-  the default policy; `disk-fill` writes 1 GiB to a writable preopen before
-  the 5 s timeout. The Scoreboard runs them under every runtime.
+  attacks of Yu et al. (USENIX Security 2025). hostbound contains all 5 under
+  the default policy. The Scoreboard runs them under every runtime.
+- Disk quotas for WASI preview 1 guests: `WasiPolicy::max_bytes_written`
+  (default 64 MiB) and `max_files_created` (default 1,000) per run. Writes and
+  creates past them fail with `EDQUOT`. Before this, a guest could write 1 GiB
+  to a writable preopen within the 5 s timeout. Components are not covered
+  yet.
 - `hostile::audit_guests` runs any guest list through a sandbox; it replaces
   `audit_cves`.
 - `Policy::clock_resolution_ns`: coarse, jittered WASI clocks against

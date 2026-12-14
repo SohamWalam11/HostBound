@@ -168,6 +168,8 @@ pub(crate) fn write_policy(w: &mut Writer, p: &Policy) -> Result<(), String> {
         max_resources,
         max_random_bytes,
         max_io_bytes,
+        max_bytes_written,
+        max_files_created,
         network,
         allow_name_lookup,
     } = wasi;
@@ -198,6 +200,8 @@ pub(crate) fn write_policy(w: &mut Writer, p: &Policy) -> Result<(), String> {
     w.usize(*max_resources)
         .u64(*max_random_bytes)
         .usize(*max_io_bytes)
+        .u64(*max_bytes_written)
+        .u64(*max_files_created)
         .usize(network.len());
     for g in network {
         w.str(g);
@@ -244,6 +248,8 @@ pub(crate) fn read_policy(r: &mut Reader<'_>) -> Result<Policy, String> {
         let max_resources = r.usize()?;
         let max_random_bytes = r.u64()?;
         let max_io_bytes = r.usize()?;
+        let max_bytes_written = r.u64()?;
+        let max_files_created = r.u64()?;
         let network = (0..r.usize()?).map(|_| r.str()).collect::<Result<_, _>>()?;
         let allow_name_lookup = r.bool()?;
         Some(WasiPolicy {
@@ -254,6 +260,8 @@ pub(crate) fn read_policy(r: &mut Reader<'_>) -> Result<Policy, String> {
             max_resources,
             max_random_bytes,
             max_io_bytes,
+            max_bytes_written,
+            max_files_created,
             network,
             allow_name_lookup,
         })
