@@ -63,6 +63,11 @@ enum Command {
         /// vulnerabilities (CVE-2023-26489, CVE-2024-51745, CVE-2025-53901).
         #[arg(long)]
         cves: bool,
+        /// Also run the host resource-isolation attacks of Yu et al.
+        /// (USENIX Security 2025): sync and file floods, inode and disk
+        /// exhaustion, thread spawning.
+        #[arg(long)]
+        resource: bool,
     },
     /// Print the default policy as TOML, as a starting point for `--policy`.
     Policy,
@@ -201,7 +206,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Run(args) => run(*args),
-        Command::Audit { policy, cves } => audit(policy.as_deref(), cves),
+        Command::Audit {
+            policy,
+            cves,
+            resource,
+        } => audit(policy.as_deref(), cves, resource),
         Command::Policy => print_policy(),
         Command::Infer { module } => infer_policy(&module),
         Command::Diff { old, new, strict } => diff(&old, &new, strict),
@@ -584,7 +593,7 @@ fn finish_isolated(r: &hostbound::IsolatedReport) -> u8 {
     code
 }
 
-fn audit(policy: Option<&Path>, cves: bool) -> Result<u8, String> {
+fn audit(policy: Option<&Path>, cves: bool, resource: bool) -> Result<u8, String> {
     let dir = std::env::temp_dir().join(format!("hostbound-audit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let policy = match policy {
@@ -603,10 +612,13 @@ fn audit(policy: Option<&Path>, cves: bool) -> Result<u8, String> {
     let report = hostbound::hostile::audit(&sandbox, || ());
     println!("{report}");
     let mut passed = report.passed();
-    if cves {
-        let cve = hostbound::hostile::audit_cves(&sandbox, || ());
-        println!("{cve}");
-        passed &= cve.passed();
+    use hostbound::hostile::{audit_guests, cve_guests, resource_guests};
+    for (wanted, suite) in [(cves, cve_guests()), (resource, resource_guests())] {
+        if wanted {
+            let extra = audit_guests(&sandbox, suite, || ());
+            println!("{extra}");
+            passed &= extra.passed();
+        }
     }
     match hostbound::hostile::timer_resolution(&sandbox, ()) {
         Ok(Some(d)) => {
@@ -700,7 +712,10 @@ fn serve_mcp(
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let signer = key.map(read_signer).transpose()?;
     if let Some(s) = &signer {
-        eprintln!("hostbound mcp: signing receipts with {}", s.public_key_hex());
+        eprintln!(
+            "hostbound mcp: signing receipts with {}",
+            s.public_key_hex()
+        );
     }
     let server = mcp::Server::new(
         ceiling,

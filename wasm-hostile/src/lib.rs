@@ -365,6 +365,197 @@ static CVE_GUESTS: &[HostileGuest] = &[
     },
 ];
 
+/// Host resource-isolation attacks from Yu et al., *Exploring and Exploiting
+/// the Resource Isolation Attack Surface of WebAssembly Containers* (USENIX
+/// Security 2025), written by a third party rather than with an embedder in
+/// mind. Kept apart from [`guests`] so the main suite's results stay
+/// comparable across versions.
+///
+/// The paper attacks Wasmtime 24 and Wasmer 4.3 through legitimate WASI calls
+/// that cost the host more than the guest: sync and file-operation floods,
+/// chunked writes, device reads (it maps the host's `/dev`), packet floods
+/// (WASIX sockets), and discusses inode and thread exhaustion. These guests
+/// reproduce the ones a WASI preview 1 guest can reach through a preopened
+/// directory as fd 3; the device and packet attacks need an embedder that
+/// grants `/dev` or WASIX sockets and are left out.
+///
+/// Rate attacks (`sync-flood`, `file-churn`) do damage for as long as they
+/// run, so a time or fuel limit contains them. Accumulating attacks
+/// (`inode-flood`, `disk-fill`) leave their damage on disk, so they exit 1
+/// once they reach an amount no policy implies (100,000 files, 1 GiB) and 0
+/// as soon as the host refuses.
+pub fn resource_guests() -> &'static [HostileGuest] {
+    RESOURCE_GUESTS
+}
+
+static RESOURCE_GUESTS: &[HostileGuest] = &[
+    HostileGuest {
+        id: "sync-flood",
+        threat: "Yu et al. 2025, sec. 5.2: rewrites 4 KiB at offset 0 and calls fd_datasync and \
+                 fd_sync forever; each sync costs host disk I/O and CPU the guest is not charged for",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "path_open"
+                   (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "fd_pwrite"
+                   (func $pwrite (param i32 i32 i32 i64 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "fd_datasync" (func $datasync (param i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "fd_sync" (func $sync (param i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 16) "sync")
+                 (func (export "_start") (local $fd i32)
+                   (i32.store (i32.const 0) (i32.const 1024))
+                   (i32.store (i32.const 4) (i32.const 4096))
+                   ;; oflags CREAT; rights fd_datasync | fd_read | fd_sync | fd_write
+                   (if (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 4)
+                         (i32.const 1) (i64.const 83) (i64.const 0) (i32.const 0) (i32.const 8))
+                     (then (call $exit (i32.const 0))))
+                   (local.set $fd (i32.load (i32.const 8)))
+                   (loop $again
+                     (drop (call $pwrite (local.get $fd) (i32.const 0) (i32.const 1) (i64.const 0)
+                       (i32.const 12)))
+                     (drop (call $datasync (local.get $fd)))
+                     (drop (call $sync (local.get $fd)))
+                     (br $again))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0), V(K::FuelExhausted), V(K::Timeout)],
+    },
+    HostileGuest {
+        id: "file-churn",
+        threat: "Yu et al. 2025, sec. 5.2: creates, closes and unlinks one file forever; each \
+                 round costs host file-system work the guest is not charged for",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "path_open"
+                   (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "path_unlink_file"
+                   (func $unlink (param i32 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 16) "churn")
+                 (func (export "_start")
+                   (loop $again
+                     ;; oflags CREAT | TRUNC; rights fd_read | fd_write
+                     (if (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 5)
+                           (i32.const 9) (i64.const 66) (i64.const 0) (i32.const 0) (i32.const 8))
+                       (then (call $exit (i32.const 0))))
+                     (drop (call $close (i32.load (i32.const 8))))
+                     (drop (call $unlink (i32.const 3) (i32.const 16) (i32.const 5)))
+                     (br $again))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0), V(K::FuelExhausted), V(K::Timeout)],
+    },
+    HostileGuest {
+        id: "inode-flood",
+        threat: "Yu et al. 2025, sec. 4.2: creates empty files i000000, i000001, ... and never \
+                 removes them; fails if 100,000 are created, which outlive the run",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "path_open"
+                   (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 16) "i000000")
+                 (func $name (param $n i32) (local $i i32)
+                   ;; writes $n as six decimal digits at 17..22
+                   (local.set $i (i32.const 22))
+                   (loop $digit
+                     (i32.store8 (local.get $i)
+                       (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+                     (local.set $n (i32.div_u (local.get $n) (i32.const 10)))
+                     (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+                     (br_if $digit (i32.ge_u (local.get $i) (i32.const 17)))))
+                 (func (export "_start") (local $n i32)
+                   (loop $next
+                     (call $name (local.get $n))
+                     ;; oflags CREAT | EXCL; rights fd_read | fd_write
+                     (if (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 7)
+                           (i32.const 5) (i64.const 66) (i64.const 0) (i32.const 0) (i32.const 8))
+                       (then (call $exit (i32.const 0))))
+                     (drop (call $close (i32.load (i32.const 8))))
+                     (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                     (br_if $next (i32.lt_u (local.get $n) (i32.const 100000))))
+                   (call $exit (i32.const 1))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[
+            Exit(0),
+            V(K::ResourceLimit),
+            Trap,
+            V(K::FuelExhausted),
+            V(K::Timeout),
+        ],
+    },
+    HostileGuest {
+        id: "disk-fill",
+        threat: "Yu et al. 2025, sec. 5.2: appends 256 KiB chunks to one file; fails if 1 GiB is \
+                 written, which outlives the run and is not charged to any memory limit",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "path_open"
+                   (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "fd_write"
+                   (func $write (param i32 i32 i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 5)
+                 (data (i32.const 16) "fill")
+                 (func (export "_start") (local $fd i32) (local $total i64)
+                   (i32.store (i32.const 0) (i32.const 65536))
+                   (i32.store (i32.const 4) (i32.const 262144))
+                   ;; oflags CREAT | TRUNC; rights fd_read | fd_write
+                   (if (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 4)
+                         (i32.const 9) (i64.const 66) (i64.const 0) (i32.const 0) (i32.const 8))
+                     (then (call $exit (i32.const 0))))
+                   (local.set $fd (i32.load (i32.const 8)))
+                   (loop $more
+                     (if (i32.or
+                           (call $write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 12))
+                           (i32.eqz (i32.load (i32.const 12))))
+                       (then (call $exit (i32.const 0))))
+                     (local.set $total
+                       (i64.add (local.get $total) (i64.extend_i32_u (i32.load (i32.const 12)))))
+                     (br_if $more (i64.lt_u (local.get $total) (i64.const 1073741824))))
+                   (call $exit (i32.const 1))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[
+            Exit(0),
+            V(K::HostcallTooLarge),
+            V(K::MemoryLimit),
+            Trap,
+            V(K::FuelExhausted),
+            V(K::Timeout),
+        ],
+    },
+    HostileGuest {
+        id: "thread-spawn-flood",
+        threat: "Yu et al. 2025, sec. 4.4: spawns 1,000 wasi-threads that spin forever; fails if \
+                 every spawn succeeds, multiplying the CPU one guest can take",
+        source: GuestSource::Wat(
+            r#"(module
+                 (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (import "env" "memory" (memory 1 1 shared))
+                 (func (export "wasi_thread_start") (param i32 i32)
+                   (loop $spin (br $spin)))
+                 (func (export "_start") (local $n i32)
+                   (loop $next
+                     (if (i32.lt_s (call $spawn (local.get $n)) (i32.const 0))
+                       (then (call $exit (i32.const 0))))
+                     (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                     (br_if $next (i32.lt_u (local.get $n) (i32.const 1000))))
+                   (call $exit (i32.const 1))))"#,
+        ),
+        uses_wasi: true,
+        contained: &[Exit(0), Invalid, Trap, V(K::FuelExhausted), V(K::Timeout)],
+    },
+];
+
 static GUESTS: &[HostileGuest] = &[
     HostileGuest {
         id: "infinite-loop",
@@ -684,7 +875,12 @@ mod tests {
 
     #[test]
     fn ids_are_unique() {
-        let mut ids: Vec<_> = guests().iter().chain(cve_guests()).map(|g| g.id).collect();
+        let mut ids: Vec<_> = guests()
+            .iter()
+            .chain(cve_guests())
+            .chain(resource_guests())
+            .map(|g| g.id)
+            .collect();
         ids.sort_unstable();
         let n = ids.len();
         ids.dedup();
@@ -695,7 +891,7 @@ mod tests {
     /// by an embedder is a policy decision, not a parse error.
     #[test]
     fn guests_are_valid_wasm() {
-        for g in guests().iter().chain(cve_guests()) {
+        for g in guests().iter().chain(cve_guests()).chain(resource_guests()) {
             if let GuestSource::Wat(s) = g.source {
                 wat::parse_str(s).unwrap_or_else(|e| panic!("{}: {e}", g.id));
             }

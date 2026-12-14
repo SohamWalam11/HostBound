@@ -14,24 +14,22 @@ use crate::sandbox::{Outcome, RunReport, Sandbox};
 /// Runs the suite through `sandbox`, calling `data` for each run's state.
 ///
 /// The time allowed per guest is the policy timeout plus one second.
-pub fn audit<T: Send + 'static>(sandbox: &Sandbox<T>, mut data: impl FnMut() -> T) -> AuditReport {
-    let max_wall = Duration::from_millis(sandbox.policy().timeout_ms) + Duration::from_secs(1);
-    audit_with(max_wall, |g| {
-        let result = sandbox
-            .compile(&g.bytes())
-            .and_then(|m| sandbox.run(&m, "_start", b"", data()));
-        observe(&result)
-    })
+pub fn audit<T: Send + 'static>(sandbox: &Sandbox<T>, data: impl FnMut() -> T) -> AuditReport {
+    audit_guests(sandbox, guests(), data)
 }
 
-/// Runs [`cve_guests`] through `sandbox`. Give the policy a preopened
-/// directory (a scratch one): the WASI guests attack through fd 3.
-pub fn audit_cves<T: Send + 'static>(
+/// Runs any list of guests through `sandbox`, such as [`cve_guests`] or
+/// [`resource_guests`]. Give the policy a preopened directory (a scratch
+/// one) for those two: their WASI guests attack through fd 3.
+///
+/// The time allowed per guest is the policy timeout plus one second.
+pub fn audit_guests<T: Send + 'static>(
     sandbox: &Sandbox<T>,
+    suite: &[HostileGuest],
     mut data: impl FnMut() -> T,
 ) -> AuditReport {
     let max_wall = Duration::from_millis(sandbox.policy().timeout_ms) + Duration::from_secs(1);
-    audit_guests_with(cve_guests(), max_wall, |g| {
+    audit_guests_with(suite, max_wall, |g| {
         let result = sandbox
             .compile(&g.bytes())
             .and_then(|m| sandbox.run(&m, "_start", b"", data()));

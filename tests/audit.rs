@@ -40,13 +40,13 @@ fn wasi_policy_contains_every_guest() {
 fn published_wasmtime_vulnerabilities_stay_fixed() {
     let dir = tempfile::tempdir().unwrap();
     let sandbox: Sandbox = Sandbox::new(wasi_policy(dir.path())).unwrap();
-    let report = hostile::audit_cves(&sandbox, || ());
+    let report = hostile::audit_guests(&sandbox, hostile::cve_guests(), || ());
     println!("{report}");
     assert!(report.passed(), "{report}");
     assert_eq!(report.findings.len(), hostile::cve_guests().len());
     // Without WASI the WASI guests are refused at the import check: still contained.
     let strict: Sandbox = Sandbox::new(Policy::default()).unwrap();
-    assert!(hostile::audit_cves(&strict, || ()).passed());
+    assert!(hostile::audit_guests(&strict, hostile::cve_guests(), || ()).passed());
 }
 
 /// The device-name guest's `path_open` call is well formed: pointed at a file
@@ -70,5 +70,27 @@ fn the_device_name_guest_can_open_ordinary_files() {
         matches!(r.outcome, hostbound::Outcome::Exited(1)),
         "{:?}",
         r.outcome
+    );
+}
+
+/// The host resource-isolation attacks of Yu et al. (USENIX Security 2025),
+/// under the default 5 s timeout.
+///
+/// Known gap: hostbound bounds how long a guest runs, not how many bytes it
+/// writes to a writable preopen, so `disk-fill` writes its 1 GiB before the
+/// timeout (2.7 s on a Windows laptop). The rate attacks and `inode-flood`
+/// are stopped by the timeout; the thread guest is refused at compile time.
+#[test]
+fn resource_isolation_attacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut policy = wasi_policy(dir.path());
+    policy.timeout_ms = Policy::default().timeout_ms;
+    let sandbox: Sandbox = Sandbox::new(policy).unwrap();
+    let report = hostile::audit_guests(&sandbox, hostile::resource_guests(), || ());
+    println!("{report}");
+    let failed: Vec<_> = report.failures().map(|f| f.id).collect();
+    assert!(
+        failed.iter().all(|id| *id == "disk-fill"),
+        "unexpected failures: {report}"
     );
 }

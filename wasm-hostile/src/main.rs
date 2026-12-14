@@ -1,7 +1,9 @@
 //! `wasm-hostile`: export the hostile guests for embedders outside Rust.
 //!
 //! ```text
-//! wasm-hostile export <dir>   write <id>.wasm for every guest and manifest.json
+//! wasm-hostile export <dir> [--suite main|cves|resource]
+//!                             write <id>.wasm for every guest of a suite
+//!                             (default: main) and manifest.json
 //! wasm-hostile list           print the guests and what each attacks
 //! wasm-hostile generate <dir> [--seed S] [--count N]
 //!                             write N random differential guests (seeds S..S+N)
@@ -10,7 +12,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use wasm_hostile::{Expect, differential_guest, guests};
+use wasm_hostile::{Expect, HostileGuest, cve_guests, differential_guest, guests, resource_guests};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -20,7 +22,9 @@ fn main() -> ExitCode {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["export", dir] => match export(Path::new(dir)) {
+        ["export", dir, rest @ ..] => match suite_arg(rest)
+            .and_then(|suite| export(Path::new(dir), suite).map_err(|e| e.to_string()))
+        {
             Ok(n) => {
                 println!("wrote {n} guests and manifest.json to {dir}");
                 ExitCode::SUCCESS
@@ -50,7 +54,7 @@ fn main() -> ExitCode {
         },
         _ => {
             eprintln!(
-                "usage: wasm-hostile export <dir> | wasm-hostile list |                  wasm-hostile generate <dir> [--seed S] [--count N]"
+                "usage: wasm-hostile export <dir> [--suite main|cves|resource] | wasm-hostile list |                  wasm-hostile generate <dir> [--seed S] [--count N]"
             );
             ExitCode::from(2)
         }
@@ -66,10 +70,20 @@ fn expect_json(e: Expect) -> serde_json::Value {
     }
 }
 
-fn export(dir: &Path) -> std::io::Result<usize> {
+/// `--suite main|cves|resource` (default main).
+fn suite_arg(rest: &[&str]) -> Result<&'static [HostileGuest], String> {
+    match rest {
+        [] | ["--suite", "main"] => Ok(guests()),
+        ["--suite", "cves"] => Ok(cve_guests()),
+        ["--suite", "resource"] => Ok(resource_guests()),
+        _ => Err(format!("unknown arguments: {}", rest.join(" "))),
+    }
+}
+
+fn export(dir: &Path, suite: &[HostileGuest]) -> std::io::Result<usize> {
     std::fs::create_dir_all(dir)?;
     let mut entries = Vec::new();
-    for g in guests() {
+    for g in suite {
         let file = format!("{}.wasm", g.id);
         std::fs::write(dir.join(&file), g.bytes())?;
         entries.push(serde_json::json!({
@@ -88,7 +102,7 @@ fn export(dir: &Path) -> std::io::Result<usize> {
     });
     let text = serde_json::to_string_pretty(&manifest).map_err(std::io::Error::other)?;
     std::fs::write(dir.join("manifest.json"), text)?;
-    Ok(guests().len())
+    Ok(suite.len())
 }
 
 /// `--seed S` (default 0) and `--count N` (default 100).

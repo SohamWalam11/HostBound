@@ -3,7 +3,8 @@ name: Scoreboard
 # Runs the 22 wasm-hostile guests under hostbound, Wasmtime, Wasmer,
 # WasmEdge and wazero with the same limits, and publishes which runtime
 # contained which guest (job summary and the `scoreboard` artifact). Then
-# runs 300 random differential guests under the same runtimes and reports
+# does the same for the host resource-isolation attacks of Yu et al. (USENIX
+# Security 2025), a suite we did not design, and runs 300 random differential guests under the same runtimes and reports
 # any guest on which they disagree.
 on:
   workflow_dispatch:
@@ -32,6 +33,7 @@ jobs:
           cargo build --release --locked -p hostbound-cli -p wasm-hostile
           echo "$PWD/target/release" >> "$GITHUB_PATH"
           target/release/wasm-hostile export guests
+          target/release/wasm-hostile export resource-guests --suite resource
 
       - name: Install Wasmtime
         continue-on-error: true
@@ -60,6 +62,9 @@ jobs:
 
       - name: Run the scoreboard
         run: python3 scoreboard/run.py guests out
+      - name: Resource-isolation attacks (Yu et al., USENIX Security 2025)
+        if: always()
+        run: python3 scoreboard/run.py resource-guests out/resource
       - name: Differential run
         if: always()
         run: |
@@ -69,6 +74,7 @@ jobs:
         if: always()
         run: |
           cat out/SCOREBOARD.md >> "$GITHUB_STEP_SUMMARY"
+          { echo; echo "## Resource-isolation attacks"; echo; cat out/resource/SCOREBOARD.md; } >> "$GITHUB_STEP_SUMMARY"
           { echo; echo "## Differential"; echo; cat out/differential/DIFFERENTIAL.md; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()

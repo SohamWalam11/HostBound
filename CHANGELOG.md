@@ -22,6 +22,13 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 - `hostile::cve_guests` and `audit_cves` (`hostbound audit --cves`):
   regression guests for CVE-2023-26489, CVE-2024-51745 and CVE-2025-53901.
   `wasm-hostile` 0.1.1 adds `cve_guests` and `audit_guests_with`.
+- `hostile::resource_guests` (`hostbound audit --resource`,
+  `wasm-hostile export <dir> --suite resource`): the host resource-isolation
+  attacks of Yu et al. (USENIX Security 2025). hostbound contains 4 of 5 under
+  the default policy; `disk-fill` writes 1 GiB to a writable preopen before
+  the 5 s timeout. The Scoreboard runs them under every runtime.
+- `hostile::audit_guests` runs any guest list through a sandbox; it replaces
+  `audit_cves`.
 - `Policy::clock_resolution_ns`: coarse, jittered WASI clocks against
   timing side channels. `hostile::timer_resolution` measures the finest timer
   a guest can build; `hostbound audit` prints it.

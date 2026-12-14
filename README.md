@@ -562,10 +562,22 @@ fn main() {
 process boundary, so the policy must not grant any. From the command line:
 `hostbound run --isolate app.wasm`.
 
-`hostile::audit_cves` (or `hostbound audit --cves`) runs regression guests
-for published Wasmtime vulnerabilities: CVE-2023-26489 (a 35-bit address on
-x86_64), CVE-2024-51745 (Windows device names) and CVE-2025-53901 (a host
-panic after `fd_renumber`).
+`hostile::audit_guests(&sandbox, hostile::cve_guests(), ..)` (or
+`hostbound audit --cves`) runs regression guests for published Wasmtime
+vulnerabilities: CVE-2023-26489 (a 35-bit address on x86_64), CVE-2024-51745
+(Windows device names) and CVE-2025-53901 (a host panic after `fd_renumber`).
+
+`hostile::resource_guests()` (or `hostbound audit --resource`) are the host
+resource-isolation attacks of Yu et al., *Exploring and Exploiting the
+Resource Isolation Attack Surface of WebAssembly Containers* (USENIX Security
+2025), a suite written by others: `sync-flood`, `file-churn`, `inode-flood`,
+`disk-fill` and `thread-spawn-flood`. Under the default policy hostbound
+contains four. The timeout stops the floods (`inode-flood` left 4,933 files
+in 5 s), and the thread guest is refused because shared memories are not
+compiled in. **`disk-fill` is not contained:** hostbound limits time, not
+bytes written to a writable preopen, and the guest wrote 1 GiB in 2.7 s.
+Grant writable directories only on a file system with a quota, or keep the
+timeout short. The Scoreboard runs these guests under every runtime too.
 - **Randomized testing:** `tests/random_guests.rs` generates valid modules
   with `wasm-smith` and checks the budget and timeout hold for every one. 400
   cases passed; CI runs 60.

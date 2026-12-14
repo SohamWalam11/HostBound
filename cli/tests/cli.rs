@@ -429,14 +429,15 @@ fn mcp_results_carry_receipts_and_replayable_traces() {
     assert!(out.status.success(), "{out:?}");
     let public = String::from_utf8(out.stdout).unwrap().trim().to_owned();
 
-    let call = |id: u32, args: serde_json::Value| {
-        serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"run_wasm","arguments":args}})
-    };
+    let call = |id: u32, args: serde_json::Value| serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"run_wasm","arguments":args}});
     let replies = mcp(
         &["--key".as_ref(), key.as_os_str()],
         &[
             call(1, serde_json::json!({"wat": CLOCKY, "seed": 5})),
-            call(2, serde_json::json!({"wat": ECHO, "grants": {"dirs": ["/nope"]}})),
+            call(
+                2,
+                serde_json::json!({"wat": ECHO, "grants": {"dirs": ["/nope"]}}),
+            ),
         ],
     );
     let run = &replies[0]["result"]["structuredContent"];
@@ -448,7 +449,12 @@ fn mcp_results_carry_receipts_and_replayable_traces() {
     );
     let refused = &replies[1]["result"];
     assert_eq!(refused["isError"], true, "{refused}");
-    assert!(refused["content"][0]["text"].as_str().unwrap().contains("/nope"));
+    assert!(
+        refused["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("/nope")
+    );
 
     let m = module(&dir, "clocky.wasm", CLOCKY);
     let receipt = dir.path().join("receipt.json");
@@ -474,5 +480,8 @@ fn mcp_results_carry_receipts_and_replayable_traces() {
         .output()
         .unwrap();
     assert_eq!(replay.status.code(), Some(0), "{replay:?}");
-    assert_eq!(String::from_utf8_lossy(&replay.stdout), run["stdout"].as_str().unwrap());
+    assert_eq!(
+        String::from_utf8_lossy(&replay.stdout),
+        run["stdout"].as_str().unwrap()
+    );
 }
