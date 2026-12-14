@@ -289,7 +289,7 @@ pub(crate) fn read_policy(r: &mut Reader<'_>) -> Result<Policy, String> {
     })
 }
 
-const KINDS: [ViolationKind; 10] = [
+const KINDS: [ViolationKind; 11] = [
     ViolationKind::ImportDenied,
     ViolationKind::ModuleTooLarge,
     ViolationKind::CompileTimeout,
@@ -300,6 +300,7 @@ const KINDS: [ViolationKind; 10] = [
     ViolationKind::StackOverflow,
     ViolationKind::ResourceLimit,
     ViolationKind::HostcallTooLarge,
+    ViolationKind::SharedBudget,
 ];
 
 pub(crate) fn kind_to_u8(k: ViolationKind) -> u8 {

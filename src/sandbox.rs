@@ -51,6 +51,7 @@ pub struct Sandbox<T: Send + 'static = ()> {
     /// Called for every socket address a component uses (see
     /// [`Sandbox::on_network`]).
     network_hook: Option<crate::network::Hook>,
+    pub(crate) shared_budget: Option<crate::SharedBudget>,
     /// Built by [`Sandbox::new_pooled`].
     pooled: bool,
 }
@@ -101,15 +102,12 @@ impl<T> SandboxState<T> {
     /// return the error from the host function to stop the guest; the run
     /// then reports [`Violation::MemoryBudget`].
     pub fn charge(&mut self, bytes: u64) -> wasmtime::Result<()> {
-        self.limiter
-            .budget
-            .charge(bytes)
-            .map_err(|v| self.record(v))
+        self.limiter.charge(bytes).map_err(|v| self.record(v))
     }
 
     /// Returns `bytes` earlier charged with [`SandboxState::charge`].
     pub fn release(&mut self, bytes: u64) {
-        self.limiter.budget.release(bytes);
+        self.limiter.release(bytes);
     }
 
     pub(crate) fn max_hostcall_bytes(&self) -> usize {
@@ -255,6 +253,7 @@ impl<T: Send + 'static> Sandbox<T> {
             policy,
             provided,
             network_hook: None,
+            shared_budget: None,
             pooled: false,
         })
     }
@@ -275,6 +274,20 @@ impl<T: Send + 'static> Sandbox<T> {
         hook: impl Fn(&crate::NetworkEvent) -> bool + Send + Sync + 'static,
     ) -> &mut Self {
         self.network_hook = Some(std::sync::Arc::new(hook));
+        self
+    }
+
+    /// Charges every run of this sandbox to `budget` as well as to its own
+    /// [`HostBudget`]. Give the same budget (or clones of it) to several
+    /// sandboxes to bound their runs together, as a cgroup would bound
+    /// processes: N sandboxes with `memory_budget_bytes` each can then take at
+    /// most `budget.limit()` between them, not N times the policy.
+    ///
+    /// [`Sandbox::run_isolated`] reserves the policy's whole
+    /// `memory_budget_bytes` for the run, because the worker's charges cannot
+    /// be seen from this process.
+    pub fn share_budget(&mut self, budget: crate::SharedBudget) -> &mut Self {
+        self.shared_budget = Some(budget);
         self
     }
 
@@ -623,16 +636,18 @@ impl<T: Send + 'static> Sandbox<T> {
             Some(w) => crate::disk_quota::DiskQuota::new(w.max_bytes_written, w.max_files_created),
             None => crate::disk_quota::DiskQuota::new(0, 0),
         };
+        let mut limiter = Limiter::new(
+            HostBudget::new(policy.memory_budget_bytes),
+            policy.max_table_elements,
+            policy.max_instances,
+            policy.max_tables,
+            policy.max_memories,
+        );
+        limiter.shared = self.shared_budget.clone();
         SandboxState {
             wasi,
             disk,
-            limiter: Limiter::new(
-                HostBudget::new(policy.memory_budget_bytes),
-                policy.max_table_elements,
-                policy.max_instances,
-                policy.max_tables,
-                policy.max_memories,
-            ),
+            limiter,
             max_hostcall_bytes: policy.max_hostcall_bytes,
             host_violation: None,
             data,

@@ -26,6 +26,10 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   `wasm-hostile export <dir> --suite resource`): the host resource-isolation
   attacks of Yu et al. (USENIX Security 2025). hostbound contains all 5 under
   the default policy. The Scoreboard runs them under every runtime.
+- `SharedBudget` and `Sandbox::share_budget`: one byte budget for the runs
+  of many sandboxes together, as a cgroup bounds processes. Runs that would
+  exceed it stop with `Violation::SharedBudget`; every run returns what it
+  held when it ends. Proved with the other budget invariants.
 - Disk quotas for WASI preview 1 guests: `WasiPolicy::max_bytes_written`
   (default 64 MiB) and `max_files_created` (default 1,000) per run. Writes and
   creates past them fail with `EDQUOT`. Before this, a guest could write 1 GiB

@@ -11,6 +11,9 @@
 //! - the memory budget never goes above its limit or below zero, and `peak`
 //!   stays between the current use and the limit, whatever the sequence of
 //!   charges and releases;
+//! - two runs sharing a [`SharedBudget`](crate::SharedBudget) never take
+//!   more than its limit between them, each stays within its own budget, and
+//!   everything returns to the shared budget when the runs end;
 //! - growth past a memory's or table's own maximum is refused without
 //!   charging the budget (the guest sees -1);
 //! - `Policy::validate` reports a numeric field if and only if its value is
@@ -21,7 +24,7 @@
 use wasmtime::ResourceLimiter;
 
 use crate::Policy;
-use crate::budget::{HostBudget, Limiter};
+use crate::budget::{HostBudget, Limiter, SharedBudget};
 use crate::policy::{MAX_STACK, MAX_TIMEOUT_MS, MIN_STACK, WASM_PAGE};
 
 #[cfg(kani)]
@@ -145,6 +148,44 @@ harness! {
             assert_eq!(b.remaining(), limit - b.used());
             assert!(b.used() <= b.peak() && b.peak() <= limit);
         }
+    }
+}
+
+harness! {
+    #[cfg_attr(kani, kani::unwind(5))]
+    fn shared_budget_bounds_runs_together() {
+        let shared = SharedBudget::new(any());
+        let run = || {
+            let mut l = Limiter::new(HostBudget::new(any()), 1, 1, 1, 1);
+            l.shared = Some(shared.clone());
+            l
+        };
+        let mut runs = [run(), run()];
+        for _ in 0..4 {
+            let i = usize::from(any::<bool>());
+            let n: u64 = any();
+            let (own, all) = (runs[i].budget.used(), shared.used());
+            if any() {
+                match runs[i].charge(n) {
+                    Ok(()) => {
+                        assert_eq!(runs[i].budget.used(), own + n);
+                        assert_eq!(shared.used(), all + n);
+                    }
+                    Err(_) => {
+                        assert_eq!(runs[i].budget.used(), own);
+                        assert_eq!(shared.used(), all);
+                    }
+                }
+            } else {
+                runs[i].release(n);
+            }
+            let held = runs[0].budget.used() + runs[1].budget.used();
+            assert_eq!(shared.used(), held);
+            assert!(shared.used() <= shared.limit());
+            assert!(runs.iter().all(|l| l.budget.used() <= l.budget.limit()));
+        }
+        drop(runs);
+        assert_eq!(shared.used(), 0);
     }
 }
 

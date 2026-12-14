@@ -112,7 +112,7 @@ pub fn stop(kind: ViolationKind) -> Stop {
         ViolationKind::ModuleTooLarge => Stop::ModuleTooLarge,
         ViolationKind::FuelExhausted => Stop::FuelExhausted,
         ViolationKind::Timeout | ViolationKind::CompileTimeout => Stop::Timeout,
-        ViolationKind::MemoryBudget => Stop::MemoryLimit,
+        ViolationKind::MemoryBudget | ViolationKind::SharedBudget => Stop::MemoryLimit,
         ViolationKind::TableLimit => Stop::TableLimit,
         ViolationKind::StackOverflow => Stop::StackOverflow,
         ViolationKind::ResourceLimit => Stop::ResourceLimit,

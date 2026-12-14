@@ -187,7 +187,12 @@ The workflow runs monthly, so new runtime releases show up here.
 2. **One shared byte budget.** Guest memory growth, table growth and the
    bytes your host functions keep for the guest (`SandboxState::charge`)
    draw from one quota. Wasmtime's `ResourceLimiter` cannot see host
-   allocations, and `StoreLimits` caps each memory separately.
+   allocations, and `StoreLimits` caps each memory separately. A
+   `SharedBudget` given to several sandboxes (`Sandbox::share_budget`)
+   bounds all their runs together, so a thousand sandboxes of 64 MiB each
+   cannot take 64 GiB of host memory; a run that would push the total past
+   it stops with `Violation::SharedBudget`, and every run returns what it
+   held when it ends. `run_isolated` reserves its whole budget up front.
 3. **A timeout that also stops blocked WASI calls.** Fuel only interrupts
    guest code. `hostbound` runs WASI asynchronously and drops a
    waiting host call when the deadline passes.

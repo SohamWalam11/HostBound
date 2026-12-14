@@ -113,6 +113,21 @@ impl<T: Send + 'static> Sandbox<T> {
                 policy.max_module_bytes
             )));
         }
+        // The worker's charges are invisible here, so hold its whole budget.
+        let _reserved = match &self.shared_budget {
+            Some(shared) => match Reservation::take(shared, policy.memory_budget_bytes) {
+                Ok(r) => Some(r),
+                Err(v) => {
+                    let mut report = rejected(v.to_string());
+                    report.outcome = IsolatedOutcome::Violation {
+                        kind: v.kind(),
+                        message: v.to_string(),
+                    };
+                    return Ok(report);
+                }
+            },
+            None => None,
+        };
         let mut req = Writer::default();
         req.0.extend_from_slice(REQUEST_MAGIC);
         wire::write_policy(&mut req, policy).map_err(Error::Setup)?;
@@ -220,6 +235,25 @@ impl<T: Send + 'static> Sandbox<T> {
         confinement.append(&mut report.confinement);
         report.confinement = confinement;
         Ok(report)
+    }
+}
+
+/// Bytes held in a shared budget until dropped.
+struct Reservation<'a> {
+    shared: &'a crate::SharedBudget,
+    bytes: u64,
+}
+
+impl<'a> Reservation<'a> {
+    fn take(shared: &'a crate::SharedBudget, bytes: u64) -> Result<Self, crate::error::Violation> {
+        shared.charge(bytes)?;
+        Ok(Self { shared, bytes })
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.shared.release(self.bytes);
     }
 }
 

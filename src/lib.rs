@@ -63,7 +63,7 @@ mod sandbox;
 mod wire;
 
 pub use boundary::{Tainted, read_guest, read_guest_str, write_guest_bytes};
-pub use budget::HostBudget;
+pub use budget::{HostBudget, SharedBudget};
 pub use component::{ComponentState, GuestComponent};
 pub use error::{DeniedImport, Error, PolicyError, Violation, ViolationKind};
 pub use isolated::{CompileWorker, compile_worker};
