@@ -12,6 +12,14 @@
 //! Modules are compiled in a separate worker process, so a compiler crash
 //! cannot take the server down.
 //!
+//! Each call can also narrow the ceiling's capabilities to the ones it needs
+//! (`grants`: some of the server's directories, read-only if asked, and some
+//! of its network grants), so one tool call cannot use what another was
+//! given. Results mark guest output as untrusted (`provenance`). A call with
+//! a `seed` runs deterministically and returns a `trace` that `hostbound
+//! replay` repeats exactly; with `--key`, every result also carries a signed
+//! `receipt` that `hostbound verify` checks.
+//!
 //! Messages are JSON-RPC 2.0, one per line, as in the MCP stdio transport.
 
 use std::io::{BufRead, Write};
@@ -21,6 +29,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use hostbound::{CompileWorker, Outcome, Policy, RunReport, Sandbox, infer};
 use serde_json::{Value, json};
+
+use hostbound::receipt::{ReceiptSigner as Signer, sha256};
 
 /// Protocol versions this server speaks, newest first.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -34,14 +44,21 @@ pub struct Server {
     ceiling: Policy,
     worker: CompileWorker,
     compile_timeout: Duration,
+    signer: Option<Signer>,
 }
 
 impl Server {
-    pub fn new(ceiling: Policy, program: PathBuf, compile_timeout: Duration) -> Self {
+    pub fn new(
+        ceiling: Policy,
+        program: PathBuf,
+        compile_timeout: Duration,
+        signer: Option<Signer>,
+    ) -> Self {
         Self {
             ceiling,
             worker: CompileWorker::new(program, WORKER_COMPILES),
             compile_timeout,
+            signer,
         }
     }
 
@@ -139,6 +156,12 @@ impl Server {
                 .ok_or("guest arguments need WASI, which this server's policy disables")?;
             wasi.args = std::iter::once("guest".to_owned()).chain(list).collect();
         }
+        if let Some(seed) = u64_arg(args, "seed")? {
+            p.deterministic_seed = Some(seed);
+        }
+        if let Some(grants) = args.get("grants") {
+            narrow(&mut p, grants)?;
+        }
         Ok(p)
     }
 
@@ -155,7 +178,7 @@ impl Server {
             .get("entry")
             .and_then(Value::as_str)
             .unwrap_or("_start");
-        let sandbox: Sandbox = Sandbox::new(policy).map_err(|e| e.to_string())?;
+        let sandbox: Sandbox = Sandbox::new(policy.clone()).map_err(|e| e.to_string())?;
         let report = if crate::is_component(&bytes) {
             let c = sandbox
                 .compile_component(&bytes)
@@ -168,8 +191,70 @@ impl Server {
             sandbox.run(&m, entry, &stdin, ())
         }
         .map_err(|e| e.to_string())?;
-        Ok(run_result(&report))
+        let mut result = run_result(&report, &sha256(&bytes));
+        let extra = &mut result["structuredContent"];
+        if policy.deterministic_seed.is_some() {
+            let trace = crate::trace::Trace::of(&bytes, &policy, entry, &stdin, &report);
+            extra["trace"] = serde_json::to_value(trace).map_err(|e| e.to_string())?;
+        }
+        if let Some(signer) = &self.signer {
+            let receipt = signer
+                .sign(&bytes, &policy, &stdin, &report)
+                .map_err(|e| e.to_string())?;
+            extra["receipt"] = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
+        }
+        Ok(result)
     }
+}
+
+/// Keeps only the ceiling's capabilities that `grants` names:
+/// `{ "dirs": ["/data", "/out:ro"], "network": ["10.0.0.0/8:443"] }`.
+/// A missing list grants nothing of that kind. Naming something the ceiling
+/// does not grant is an error, not a silent drop.
+fn narrow(p: &mut Policy, grants: &Value) -> Result<(), String> {
+    let list = |key: &str| -> Result<Vec<String>, String> {
+        match grants.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(v) => v
+                .as_array()
+                .and_then(|a| a.iter().map(|x| x.as_str().map(str::to_owned)).collect())
+                .ok_or(format!("`grants.{key}` must be an array of strings")),
+        }
+    };
+    if !grants.is_object() {
+        return Err("`grants` must be an object".into());
+    }
+    let (dirs, network) = (list("dirs")?, list("network")?);
+    let Some(wasi) = p.wasi.as_mut() else {
+        return if dirs.is_empty() && network.is_empty() {
+            Ok(())
+        } else {
+            Err("this server's policy disables WASI, so it grants no directories or network".into())
+        };
+    };
+    let mut preopens = Vec::new();
+    for d in &dirs {
+        let (path, read_only) = d
+            .strip_suffix(":ro")
+            .map_or((d.as_str(), false), |p| (p, true));
+        let mut pre = wasi
+            .preopens
+            .iter()
+            .find(|pre| pre.guest_path == path)
+            .ok_or(format!("`{path}` is not a directory this server grants"))?
+            .clone();
+        pre.read_only |= read_only;
+        preopens.push(pre);
+    }
+    for n in &network {
+        if !wasi.network.contains(n) {
+            return Err(format!("`{n}` is not a network grant of this server"));
+        }
+    }
+    wasi.preopens = preopens;
+    wasi.allow_name_lookup &= !network.is_empty();
+    wasi.network = network;
+    Ok(())
 }
 
 fn initialize(params: &Value) -> Value {
@@ -202,6 +287,15 @@ fn tools() -> Value {
             "fuel": { "type": "integer", "minimum": 0, "description": "Fuel limit, at most the server's." },
             "timeout_ms": { "type": "integer", "minimum": 1, "description": "Wall-clock limit, at most the server's." },
             "memory_mib": { "type": "integer", "minimum": 0, "description": "Memory budget in MiB, at most the server's." },
+            "seed": { "type": "integer", "minimum": 0, "description": "Run deterministically: clocks and randomness come from the seed. The result then includes a `trace` that `hostbound replay` repeats exactly." },
+            "grants": {
+                "type": "object",
+                "description": "Use only these of the server's capabilities for this call. Without `grants` the call gets all of them.",
+                "properties": {
+                    "dirs": { "type": "array", "items": { "type": "string" }, "description": "Guest paths of the server's directories, with `:ro` to make one read-only." },
+                    "network": { "type": "array", "items": { "type": "string" }, "description": "Network grants of the server, written as in its policy." },
+                },
+            },
         })
         .as_object(),
     ) {
@@ -253,7 +347,7 @@ fn u64_arg(args: &Value, key: &str) -> Result<Option<u64>, String> {
     }
 }
 
-fn run_result(r: &RunReport<()>) -> Value {
+fn run_result(r: &RunReport<()>, module_sha256: &str) -> Value {
     let (status, exit_code, detail) = match &r.outcome {
         Outcome::Exited(c) => ("exited", Some(*c), format!("exited with code {c}")),
         Outcome::Violation(v) => ("stopped", None, format!("stopped by policy: {v}")),
@@ -267,11 +361,17 @@ fn run_result(r: &RunReport<()>) -> Value {
         r.peak_budget_bytes.div_ceil(1024),
         r.elapsed.as_secs_f64() * 1000.0
     );
+    // Output comes from code nobody vouched for: label it, so that it is read
+    // as data, not as instructions.
     if !stdout.is_empty() {
-        text.push_str(&format!("\n--- stdout ---\n{stdout}"));
+        text.push_str(&format!(
+            "\n--- stdout (untrusted guest output) ---\n{stdout}"
+        ));
     }
     if !stderr.is_empty() {
-        text.push_str(&format!("\n--- stderr ---\n{stderr}"));
+        text.push_str(&format!(
+            "\n--- stderr (untrusted guest output) ---\n{stderr}"
+        ));
     }
     json!({
         "content": [{ "type": "text", "text": text }],
@@ -286,6 +386,11 @@ fn run_result(r: &RunReport<()>) -> Value {
             "fuel_consumed": r.fuel_consumed,
             "peak_memory_bytes": r.peak_budget_bytes,
             "elapsed_ms": r.elapsed.as_secs_f64() * 1000.0,
+            "provenance": {
+                "origin": "untrusted-wasm-guest",
+                "fields": ["stdout", "stderr"],
+                "module_sha256": module_sha256,
+            },
         },
         "isError": exit_code != Some(0),
     })
@@ -334,4 +439,59 @@ fn inspect_wasm(args: &Value) -> Result<Value, String> {
 
 fn error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hostbound::Preopen;
+
+    fn ceiling() -> Policy {
+        let mut p = Policy::default();
+        let w = p.enable_wasi();
+        for g in ["/a", "/b"] {
+            w.preopens.push(Preopen {
+                host_path: g.into(),
+                guest_path: g.into(),
+                read_only: false,
+            });
+        }
+        w.network = vec!["10.0.0.0/8:443".into()];
+        w.allow_name_lookup = true;
+        p
+    }
+
+    #[test]
+    fn grants_keep_only_what_they_name() {
+        let mut p = ceiling();
+        narrow(&mut p, &json!({ "dirs": ["/b:ro"] })).unwrap();
+        let w = p.wasi.unwrap();
+        assert_eq!(w.preopens.len(), 1);
+        assert_eq!(w.preopens[0].guest_path, "/b");
+        assert!(w.preopens[0].read_only);
+        assert!(w.network.is_empty());
+        assert!(!w.allow_name_lookup);
+
+        let mut p = ceiling();
+        narrow(&mut p, &json!({ "network": ["10.0.0.0/8:443"] })).unwrap();
+        let w = p.wasi.unwrap();
+        assert!(w.preopens.is_empty());
+        assert!(w.allow_name_lookup);
+    }
+
+    #[test]
+    fn grants_cannot_add_anything() {
+        for g in [
+            json!({ "dirs": ["/c"] }),
+            json!({ "dirs": ["/"] }),
+            json!({ "network": ["0.0.0.0/0"] }),
+            json!({ "dirs": "/a" }),
+            json!(["/a"]),
+        ] {
+            assert!(narrow(&mut ceiling(), &g).is_err(), "{g}");
+        }
+        let mut no_wasi = Policy::default();
+        assert!(narrow(&mut no_wasi, &json!({ "dirs": ["/a"] })).is_err());
+        assert!(narrow(&mut no_wasi, &json!({})).is_ok());
+    }
 }

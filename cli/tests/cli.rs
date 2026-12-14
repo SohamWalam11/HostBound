@@ -395,3 +395,84 @@ fn audit_cves_runs_the_regression_guests() {
         "{text}"
     );
 }
+
+/// Sends `requests` to `hostbound mcp <extra>` and returns the replies.
+fn mcp(extra: &[&std::ffi::OsStr], requests: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut child = hostbound()
+        .arg("mcp")
+        .args(extra)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for r in requests {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn mcp_results_carry_receipts_and_replayable_traces() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("mcp.key");
+    let out = hostbound().arg("keygen").arg(&key).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let public = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+
+    let call = |id: u32, args: serde_json::Value| {
+        serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"run_wasm","arguments":args}})
+    };
+    let replies = mcp(
+        &["--key".as_ref(), key.as_os_str()],
+        &[
+            call(1, serde_json::json!({"wat": CLOCKY, "seed": 5})),
+            call(2, serde_json::json!({"wat": ECHO, "grants": {"dirs": ["/nope"]}})),
+        ],
+    );
+    let run = &replies[0]["result"]["structuredContent"];
+    assert_eq!(run["provenance"]["origin"], "untrusted-wasm-guest", "{run}");
+    assert_eq!(run["receipt"]["public_key"], public.as_str());
+    assert_eq!(
+        run["receipt"]["payload"]["module_sha256"],
+        run["provenance"]["module_sha256"]
+    );
+    let refused = &replies[1]["result"];
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused["content"][0]["text"].as_str().unwrap().contains("/nope"));
+
+    let m = module(&dir, "clocky.wasm", CLOCKY);
+    let receipt = dir.path().join("receipt.json");
+    std::fs::write(&receipt, run["receipt"].to_string()).unwrap();
+    let verified = hostbound()
+        .arg("verify")
+        .arg(&receipt)
+        .args(["--public-key", &public])
+        .arg("--module")
+        .arg(&m)
+        .output()
+        .unwrap();
+    assert_eq!(verified.status.code(), Some(0), "{verified:?}");
+
+    // The seeded run replays exactly, with the same output.
+    let trace = dir.path().join("trace.json");
+    std::fs::write(&trace, run["trace"].to_string()).unwrap();
+    let replay = hostbound()
+        .arg("replay")
+        .arg(&trace)
+        .arg(&m)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(replay.status.code(), Some(0), "{replay:?}");
+    assert_eq!(String::from_utf8_lossy(&replay.stdout), run["stdout"].as_str().unwrap());
+}

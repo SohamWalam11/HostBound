@@ -34,6 +34,14 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   calls. `scoreboard/differential.py` runs them under every runtime on PATH
   and reports any guest on which the runtimes disagree; the Scoreboard
   workflow runs 300 of them.
+- MCP server (`hostbound mcp`):
+  - `run_wasm` takes `grants`, to narrow the server's directories (optionally
+    to read-only) and network grants for one call, and `seed`, to run
+    deterministically.
+  - Results mark guest output as untrusted (`provenance`).
+  - With `--key`, every result carries a signed receipt (`hostbound
+    verify`). A call with `seed` also returns a trace that `hostbound
+    replay` repeats exactly.
 
 ### Fixed
 

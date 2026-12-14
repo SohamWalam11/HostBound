@@ -8,7 +8,7 @@
 //! hostbound audit
 //! hostbound infer plugin.wasm > policy.toml
 //! hostbound diff plugin-1.0.wasm plugin-1.1.wasm
-//! hostbound mcp
+//! hostbound mcp --key mcp.key
 //! ```
 //!
 //! Exit codes for `run`: the guest's own exit code when it exits; 125 when a
@@ -118,6 +118,10 @@ enum Command {
         /// Deadline for compiling one module, in milliseconds.
         #[arg(long, default_value_t = 30_000)]
         compile_timeout_ms: u64,
+        /// Secret key file from `hostbound keygen`: every `run_wasm` result
+        /// then carries a signed receipt.
+        #[arg(long, value_name = "FILE")]
+        key: Option<PathBuf>,
     },
 }
 
@@ -215,7 +219,8 @@ fn main() -> ExitCode {
         Command::Mcp {
             policy,
             compile_timeout_ms,
-        } => serve_mcp(policy.as_deref(), compile_timeout_ms),
+            key,
+        } => serve_mcp(policy.as_deref(), compile_timeout_ms, key.as_deref()),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -677,7 +682,11 @@ fn diff(old: &Path, new: &Path, strict: bool) -> Result<u8, String> {
     })
 }
 
-fn serve_mcp(policy: Option<&Path>, compile_timeout_ms: u64) -> Result<u8, String> {
+fn serve_mcp(
+    policy: Option<&Path>,
+    compile_timeout_ms: u64,
+    key: Option<&Path>,
+) -> Result<u8, String> {
     let ceiling = match policy {
         Some(p) => load_policy(Some(p))?,
         None => {
@@ -689,7 +698,16 @@ fn serve_mcp(policy: Option<&Path>, compile_timeout_ms: u64) -> Result<u8, Strin
     // Fail at startup, not on the first call, if the policy is invalid.
     ceiling.validate().map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
-    let server = mcp::Server::new(ceiling, exe, Duration::from_millis(compile_timeout_ms));
+    let signer = key.map(read_signer).transpose()?;
+    if let Some(s) = &signer {
+        eprintln!("hostbound mcp: signing receipts with {}", s.public_key_hex());
+    }
+    let server = mcp::Server::new(
+        ceiling,
+        exe,
+        Duration::from_millis(compile_timeout_ms),
+        signer,
+    );
     server.serve().map_err(|e| format!("mcp: {e}"))?;
     Ok(0)
 }

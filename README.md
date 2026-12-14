@@ -281,6 +281,27 @@ With Docker, use `"command": "docker"` and
 `"args": ["run", "--rm", "-i", "ghcr.io/sohamwalam11/hostbound", "mcp"]`.
 Pass `--policy policy.toml` to set the ceiling.
 
+### Per-call grants, provenance, receipts and replay
+
+- **Per-call grants.** A `run_wasm` call can take `grants` to use only part
+  of the ceiling, for example `{"dirs": ["/data:ro"], "network": []}`. The
+  guest then sees `/data`, read-only, and none of the server's other
+  directories or network grants. Naming anything the ceiling does not grant
+  is an error. A call without `grants` gets the whole ceiling, as before.
+- **Provenance.** Results label stdout and stderr as untrusted guest output
+  (`structuredContent.provenance`, with the module's SHA-256). This lets an
+  agent treat what a guest prints as data, not as instructions.
+- **Receipts.** Start the server with `hostbound mcp --key mcp.key` (a key
+  from `hostbound keygen`). Every `run_wasm` result then carries
+  `structuredContent.receipt`, the same signed receipt as
+  `hostbound run --receipt`. Save it as JSON and check it with
+  `hostbound verify receipt.json --public-key <hex> --module app.wasm`.
+- **Replay.** A call with `seed` runs in deterministic mode (clocks and
+  randomness come from the seed). Its result carries
+  `structuredContent.trace`, the same trace as `hostbound run --record`.
+  `hostbound replay trace.json app.wasm` repeats the run and reports any
+  difference in outcome, output or fuel.
+
 ## Python
 
 ```sh
