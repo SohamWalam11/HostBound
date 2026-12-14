@@ -246,3 +246,53 @@ impl Drop for Job {
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
     }
 }
+
+/// What confinement does, not only that it was applied: a confined process
+/// cannot start another program and cannot read outside its preopens. The
+/// check runs in a child (this test binary, re-run), because confinement
+/// cannot be undone.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use crate::policy::{Policy, Preopen};
+
+    const CHILD: &str = "HOSTBOUND_CONFINE_CHILD";
+    const NAME: &str = "confine::tests::a_confined_process_cannot_spawn_or_read_outside";
+
+    #[test]
+    fn a_confined_process_cannot_spawn_or_read_outside() {
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = std::path::PathBuf::from(dir);
+            let mut policy = Policy::default();
+            policy.enable_wasi().preopens = vec![Preopen {
+                host_path: dir.clone(),
+                guest_path: "/".into(),
+                read_only: false,
+            }];
+            let applied = super::confine_self(&policy);
+            println!("applied: {applied:?}");
+            assert!(applied.iter().any(|a| a == "seccomp"), "{applied:?}");
+            assert!(
+                std::process::Command::new("/bin/true").status().is_err(),
+                "a confined process started another program"
+            );
+            if applied.iter().any(|a| a.starts_with("landlock")) {
+                assert!(
+                    std::fs::read("/etc/passwd").is_err(),
+                    "read outside the preopen"
+                );
+                std::fs::write(dir.join("inside"), b"x").expect("write inside the preopen");
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, dir.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+    }
+}
