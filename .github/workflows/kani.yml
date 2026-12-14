@@ -3,7 +3,8 @@ name: Kani
 # Model-checks the harnesses in src/proofs.rs and cli/src/mcp.rs: the memory
 # budget stays within its limit, growth past a declared maximum is refused
 # uncharged, `Policy::validate` reports exactly the bad numeric fields, and
-# an MCP request never raises a ceiling limit. The same harnesses run as
+# an MCP request never raises a ceiling limit, and runs sharing a
+# SharedBudget never hold more than its limit together. The same harnesses run as
 # randomized tests in the normal test suite.
 on:
   workflow_dispatch:
@@ -31,6 +32,6 @@ jobs:
           cargo install --locked kani-verifier
           cargo kani setup
       - name: hostbound
-        run: cargo kani -p hostbound --harness proofs::
+        run: cargo kani -p hostbound --harness "proofs::"
       - name: hostbound-cli
-        run: cargo kani -p hostbound-cli --harness proofs::
+        run: cargo kani -p hostbound-cli --harness "proofs::"
