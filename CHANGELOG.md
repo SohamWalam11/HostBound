@@ -32,6 +32,13 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   `assert_exhaustion` case of the WebAssembly spec test suite (Apache-2.0,
   vendored unmodified). hostbound contains all 7. The Scoreboard runs both
   suites under every runtime.
+- `scoreboard/real_programs.py`: runs the WASI test suite's 72 prebuilt
+  programs and two interpreters under the default policy and plain Wasmtime
+  to count false positives (0 of 72; both interpreters need a larger
+  policy). The Scoreboard workflow runs it.
+- `hostbound run` gives the guest `argv[0]` (the module's file name) even
+  without guest arguments, as Wasmtime does. Programs that check their
+  argument count failed before.
 - `SharedBudget` and `Sandbox::share_budget`: one byte budget for the runs
   of many sandboxes together, as a cgroup bounds processes. Runs that would
   exceed it stop with `Violation::SharedBudget`; every run returns what it

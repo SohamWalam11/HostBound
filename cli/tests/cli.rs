@@ -485,3 +485,34 @@ fn mcp_results_carry_receipts_and_replayable_traces() {
         run["stdout"].as_str().unwrap()
     );
 }
+
+/// Exits with the guest's argument count.
+const ARGC: &str = r#"(module
+  (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (func (export "_start")
+    (drop (call $sizes (i32.const 0) (i32.const 4)))
+    (call $exit (i32.load (i32.const 0)))))"#;
+
+/// argv[0] is the program's name even without guest arguments, as in
+/// Wasmtime; programs that check their argument count expect it (found by
+/// the WASI test suite's `args_sizes_get-no-arguments`).
+#[test]
+fn argv_starts_with_the_program_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = module(&dir, "argc.wasm", ARGC);
+    let none = hostbound()
+        .args(["run", "--wasi"])
+        .arg(&m)
+        .output()
+        .unwrap();
+    assert_eq!(none.status.code(), Some(1), "{none:?}");
+    let two = hostbound()
+        .args(["run"])
+        .arg(&m)
+        .args(["--", "a", "b"])
+        .output()
+        .unwrap();
+    assert_eq!(two.status.code(), Some(3), "{two:?}");
+}

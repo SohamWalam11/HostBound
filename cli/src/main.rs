@@ -302,10 +302,14 @@ fn run(a: RunArgs) -> Result<u8, String> {
             .file_name()
             .map_or_else(|| "module".into(), |n| n.to_string_lossy().into_owned());
         let wasi = policy.enable_wasi();
+        // argv[0] is the program's name, as in Wasmtime and POSIX: programs
+        // that check their argument count expect it.
         if !a.args.is_empty() {
             wasi.args = std::iter::once(name)
                 .chain(a.args.iter().cloned())
                 .collect();
+        } else if wasi.args.is_empty() {
+            wasi.args = vec![name];
         }
         for e in &a.envs {
             let (k, v) = e

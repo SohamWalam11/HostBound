@@ -178,6 +178,28 @@ module, so a rejected flag cannot pass for containment. Full table and rules:
 
 The workflow runs monthly, so new runtime releases show up here.
 
+### Real programs: what the defaults break
+
+Strict defaults are only useful if legitimate code still runs.
+[`scoreboard/real_programs.py`](scoreboard/real_programs.py) runs the 72
+prebuilt `wasm32-wasip1` programs of the
+[WASI test suite](https://github.com/WebAssembly/wasi-testsuite) (Rust, C and
+AssemblyScript, each with its expected exit code and output) and two
+interpreters, under hostbound's default policy and under plain Wasmtime.
+Results on Windows, release build
+([`scoreboard/REAL_PROGRAMS.md`](scoreboard/REAL_PROGRAMS.md)):
+
+| Programs | Result |
+|---|---|
+| WASI test suite, 72 programs | 67 pass under both, **0 fail only under hostbound**, 5 fail under both (symlinks need a Windows privilege) |
+| Python 3.12 (25 MiB module) | refused by the defaults: needs `max_module_bytes` 64 MiB and more than 500M fuel |
+| Ruby 3.2 slim | refused by the defaults: peaks at 79 MiB, over the 64 MiB budget |
+
+The defaults fit plugins and small tools. Full language runtimes need a
+larger policy, which hostbound names in its refusal. The run also found a CLI
+bug, now fixed: without guest arguments the guest got no `argv[0]`. The
+Scoreboard workflow repeats this run on Linux.
+
 ## What it adds on top of Wasmtime
 
 1. **A validated `Policy` with strict defaults.** It sets every relevant
