@@ -228,14 +228,48 @@ impl Limiter {
         }
     }
 
-    fn charge_growth(&mut self, bytes: u64) -> wasmtime::Result<bool> {
-        match self.charge(bytes) {
-            Ok(()) => {
-                self.pending = bytes;
-                Ok(true)
-            }
-            Err(v) => Err(self.fail(v)),
+    fn charge_growth(&mut self, bytes: u64) -> Result<bool, Violation> {
+        self.charge(bytes)?;
+        self.pending = bytes;
+        Ok(true)
+    }
+
+    /// Decides a memory growth: `Ok(false)` past the memory's own maximum,
+    /// `Ok(true)` once charged, `Err` over budget. Kept free of Wasmtime's
+    /// error type so the proofs can check it.
+    pub(crate) fn grow_memory(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, Violation> {
+        if beyond(desired, maximum) {
+            return Ok(false);
         }
+        let delta = (desired as u64).saturating_sub(current as u64);
+        self.charge_growth(delta)
+    }
+
+    /// Decides a table growth, as [`grow_memory`](Self::grow_memory) does,
+    /// also refusing more elements than the policy allows.
+    pub(crate) fn grow_table(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, Violation> {
+        if beyond(desired, maximum) {
+            return Ok(false);
+        }
+        let desired = desired as u64;
+        if desired > self.max_table_elements {
+            return Err(Violation::TableLimit {
+                limit: self.max_table_elements,
+                requested: desired,
+            });
+        }
+        let delta = desired.saturating_sub(current as u64);
+        self.charge_growth(delta.saturating_mul(TABLE_ELEMENT_BYTES))
     }
 
     fn refund_pending(&mut self) {
@@ -268,11 +302,8 @@ impl wasmtime::ResourceLimiter for Limiter {
         desired: usize,
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        if beyond(desired, maximum) {
-            return Ok(false);
-        }
-        let delta = (desired as u64).saturating_sub(current as u64);
-        self.charge_growth(delta)
+        self.grow_memory(current, desired, maximum)
+            .map_err(|v| self.fail(v))
     }
 
     fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
@@ -286,18 +317,8 @@ impl wasmtime::ResourceLimiter for Limiter {
         desired: usize,
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        if beyond(desired, maximum) {
-            return Ok(false);
-        }
-        let desired = desired as u64;
-        if desired > self.max_table_elements {
-            return Err(self.fail(Violation::TableLimit {
-                limit: self.max_table_elements,
-                requested: desired,
-            }));
-        }
-        let delta = desired.saturating_sub(current as u64);
-        self.charge_growth(delta.saturating_mul(TABLE_ELEMENT_BYTES))
+        self.grow_table(current, desired, maximum)
+            .map_err(|v| self.fail(v))
     }
 
     fn table_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {

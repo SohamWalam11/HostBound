@@ -175,10 +175,16 @@ def apps(apps_dir, hostbound, wasmtime, out_dir):
 
 
 def main():
-    tests, out_dir = sys.argv[1], sys.argv[2]
-    hostbound = sys.argv[3] if len(sys.argv) > 3 else "hostbound"
-    wasmtime = sys.argv[4] if len(sys.argv) > 4 else "wasmtime"
-    apps_dir = sys.argv[5] if len(sys.argv) > 5 else None
+    # Programs run in a fresh temporary directory, so every path given here
+    # must be absolute; a bare command name is left for PATH to find.
+    def given(i, default):
+        arg = sys.argv[i] if len(sys.argv) > i else default
+        return os.path.abspath(arg) if arg and os.path.dirname(arg) else arg
+
+    tests, out_dir = os.path.abspath(sys.argv[1]), sys.argv[2]
+    hostbound = given(3, "hostbound")
+    wasmtime = given(4, "wasmtime")
+    apps_dir = os.path.abspath(sys.argv[5]) if len(sys.argv) > 5 else None
     os.makedirs(out_dir, exist_ok=True)
     app_rows = apps(apps_dir, hostbound, wasmtime, out_dir) if apps_dir else []
     results = []

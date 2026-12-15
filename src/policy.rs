@@ -235,52 +235,57 @@ impl Policy {
         self
     }
 
+    /// Each numeric field with whether its value is out of range, in the
+    /// order [`validate`](Self::validate) reports them. Kept free of strings
+    /// so the proofs can check it for every value.
+    pub(crate) fn numeric_checks(&self) -> [(&'static str, bool); 8] {
+        [
+            ("fuel", self.fuel == 0),
+            (
+                "timeout_ms",
+                self.timeout_ms == 0 || self.timeout_ms > MAX_TIMEOUT_MS,
+            ),
+            ("memory_budget_bytes", self.memory_budget_bytes < WASM_PAGE),
+            ("max_instances", self.max_instances == 0),
+            (
+                "max_wasm_stack_bytes",
+                !(MIN_STACK..=MAX_STACK).contains(&self.max_wasm_stack_bytes),
+            ),
+            ("max_module_bytes", self.max_module_bytes == 0),
+            ("clock_resolution_ns", self.clock_resolution_ns == Some(0)),
+            ("max_hostcall_bytes", self.max_hostcall_bytes == 0),
+        ]
+    }
+
     /// Checks every field and returns all problems found, not just the first.
     pub fn validate(&self) -> Result<(), PolicyError> {
         let mut problems = Vec::new();
         let mut bad = |field: &'static str, msg: String| problems.push((field, msg));
 
-        if self.fuel == 0 {
-            bad("fuel", "must be greater than 0".into());
-        }
-        if self.timeout_ms == 0 || self.timeout_ms > MAX_TIMEOUT_MS {
-            bad(
-                "timeout_ms",
-                format!("must be between 1 and {MAX_TIMEOUT_MS}"),
-            );
-        }
-        if self.memory_budget_bytes < WASM_PAGE {
-            bad(
-                "memory_budget_bytes",
-                format!("must be at least one Wasm page ({WASM_PAGE} bytes)"),
-            );
-        }
-        if self.max_instances == 0 {
-            bad("max_instances", "must be at least 1".into());
-        }
-        if !(MIN_STACK..=MAX_STACK).contains(&self.max_wasm_stack_bytes) {
-            bad(
-                "max_wasm_stack_bytes",
-                format!("must be between {MIN_STACK} and {MAX_STACK}"),
-            );
-        }
-        if self.max_module_bytes == 0 {
-            bad("max_module_bytes", "must be greater than 0".into());
+        for (field, out_of_range) in self.numeric_checks() {
+            if out_of_range {
+                let rule = match field {
+                    "timeout_ms" => format!("must be between 1 and {MAX_TIMEOUT_MS}"),
+                    "memory_budget_bytes" => {
+                        format!("must be at least one Wasm page ({WASM_PAGE} bytes)")
+                    }
+                    "max_instances" => "must be at least 1".into(),
+                    "max_wasm_stack_bytes" => {
+                        format!("must be between {MIN_STACK} and {MAX_STACK}")
+                    }
+                    "clock_resolution_ns" => {
+                        "must be at least 1 (or None for full precision)".into()
+                    }
+                    _ => "must be greater than 0".into(),
+                };
+                bad(field, rule);
+            }
         }
         if self.compile_cache && !cfg!(feature = "cache") {
             bad(
                 "compile_cache",
                 "needs hostbound built with the `cache` feature".into(),
             );
-        }
-        if self.clock_resolution_ns == Some(0) {
-            bad(
-                "clock_resolution_ns",
-                "must be at least 1 (or None for full precision)".into(),
-            );
-        }
-        if self.max_hostcall_bytes == 0 {
-            bad("max_hostcall_bytes", "must be greater than 0".into());
         }
         for (module, name) in &self.allowed_host_imports {
             if module.is_empty() || name.is_empty() {
