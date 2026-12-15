@@ -190,6 +190,9 @@ harness! {
 }
 
 harness! {
+    // The bound is for the error path of `unwrap`, which the guest never
+    // reaches here but Kani must still unwind.
+    #[cfg_attr(kani, kani::unwind(3))]
     fn growth_past_the_declared_maximum_is_refused_uncharged() {
         let limit: u64 = any();
         let (current, desired, maximum): (usize, usize, usize) = (any(), any(), any());
