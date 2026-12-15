@@ -16,12 +16,12 @@
 //!   everything returns to the shared budget when the runs end;
 //! - growth past a memory's or table's own maximum is refused without
 //!   charging the budget (the guest sees -1);
-//! - `Policy::validate` reports a numeric field if and only if its value is
-//!   out of range, and every bad field at once.
+//! - each numeric policy field is classified bad if and only if its value is
+//!   out of range; that `Policy::validate` then reports exactly those fields,
+//!   all at once, is checked as a randomized test only, because Kani cannot
+//!   explore its message formatting in reasonable time.
 
 #![allow(clippy::field_reassign_with_default)]
-
-use wasmtime::ResourceLimiter;
 
 use crate::Policy;
 use crate::budget::{HostBudget, Limiter, SharedBudget};
@@ -190,9 +190,6 @@ harness! {
 }
 
 harness! {
-    // The bound is for the error path of `unwrap`, which the guest never
-    // reaches here but Kani must still unwind.
-    #[cfg_attr(kani, kani::unwind(3))]
     fn growth_past_the_declared_maximum_is_refused_uncharged() {
         let limit: u64 = any();
         let (current, desired, maximum): (usize, usize, usize) = (any(), any(), any());
@@ -200,15 +197,15 @@ harness! {
             continue;
         }
         let mut l = Limiter::new(HostBudget::new(limit), any(), 1, 1, 1);
-        assert!(!l.memory_growing(current, desired, Some(maximum)).unwrap());
-        assert!(!l.table_growing(current, desired, Some(maximum)).unwrap());
+        // The Wasmtime `ResourceLimiter` methods only map these results' errors.
+        assert!(matches!(l.grow_memory(current, desired, Some(maximum)), Ok(false)));
+        assert!(matches!(l.grow_table(current, desired, Some(maximum)), Ok(false)));
         assert_eq!(l.budget.used(), 0);
         assert!(l.violation.is_none());
     }
 }
 
 harness! {
-    #[cfg_attr(kani, kani::unwind(24))]
     fn validate_reports_exactly_the_bad_numeric_fields() {
         let mut p = Policy::default();
         p.fuel = any();
@@ -219,36 +216,37 @@ harness! {
         p.max_module_bytes = any();
         p.max_hostcall_bytes = any();
         p.clock_resolution_ns = any();
-        let reported: Vec<&str> = match p.validate() {
-            Ok(()) => Vec::new(),
-            Err(e) => e.problems.iter().map(|(f, _)| *f).collect(),
-        };
-        let bad = |f: &str| reported.contains(&f);
-        assert_eq!(bad("fuel"), p.fuel == 0);
+        // The classification, proved for every value. Positional, so the
+        // proof needs no string comparisons.
+        let checks = p.numeric_checks();
+        let [fuel, timeout, memory, instances, stack, module, clock, hostcall] =
+            checks.map(|(_, out_of_range)| out_of_range);
+        assert_eq!(fuel, p.fuel == 0);
+        assert_eq!(timeout, p.timeout_ms == 0 || p.timeout_ms > MAX_TIMEOUT_MS);
+        assert_eq!(memory, p.memory_budget_bytes < WASM_PAGE);
+        assert_eq!(instances, p.max_instances == 0);
         assert_eq!(
-            bad("timeout_ms"),
-            p.timeout_ms == 0 || p.timeout_ms > MAX_TIMEOUT_MS
-        );
-        assert_eq!(bad("memory_budget_bytes"), p.memory_budget_bytes < WASM_PAGE);
-        assert_eq!(bad("max_instances"), p.max_instances == 0);
-        assert_eq!(
-            bad("max_wasm_stack_bytes"),
+            stack,
             !(MIN_STACK..=MAX_STACK).contains(&p.max_wasm_stack_bytes)
         );
-        assert_eq!(bad("max_module_bytes"), p.max_module_bytes == 0);
-        assert_eq!(bad("max_hostcall_bytes"), p.max_hostcall_bytes == 0);
-        assert_eq!(bad("clock_resolution_ns"), p.clock_resolution_ns == Some(0));
-        // Nothing else is reported for these fields.
-        let numeric = [
-            "fuel",
-            "timeout_ms",
-            "memory_budget_bytes",
-            "max_instances",
-            "max_wasm_stack_bytes",
-            "max_module_bytes",
-            "max_hostcall_bytes",
-            "clock_resolution_ns",
-        ];
-        assert!(reported.iter().all(|f| numeric.contains(f)));
+        assert_eq!(module, p.max_module_bytes == 0);
+        assert_eq!(clock, p.clock_resolution_ns == Some(0));
+        assert_eq!(hostcall, p.max_hostcall_bytes == 0);
+        // `validate` reports exactly the fields classified bad, all at once.
+        // Its messages are formatted strings, which Kani cannot explore in
+        // reasonable time, so this part runs as a randomized test only.
+        #[cfg(not(kani))]
+        {
+            let reported: Vec<&str> = match p.validate() {
+                Ok(()) => Vec::new(),
+                Err(e) => e.problems.iter().map(|(f, _)| *f).collect(),
+            };
+            let expected: Vec<&str> = checks
+                .iter()
+                .filter(|(_, out_of_range)| *out_of_range)
+                .map(|(f, _)| *f)
+                .collect();
+            assert_eq!(reported, expected);
+        }
     }
 }
