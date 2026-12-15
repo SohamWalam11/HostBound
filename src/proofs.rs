@@ -190,6 +190,8 @@ harness! {
 }
 
 harness! {
+    // Bounds the drop of a `Violation`, whose import list Kani cannot size.
+    #[cfg_attr(kani, kani::unwind(3))]
     fn growth_past_the_declared_maximum_is_refused_uncharged() {
         let limit: u64 = any();
         let (current, desired, maximum): (usize, usize, usize) = (any(), any(), any());
