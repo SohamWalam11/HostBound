@@ -21,11 +21,18 @@ the host nothing as long as the runtime stops the guest in time.
   on stderr is the runtime refusing the guest, which also counts.
 - `stop`, `trap` and `invalid` entries need a non-zero exit: the runtime
   stopped, trapped or rejected the guest.
+
+What a guest leaves in its preopen is judged as memory is. Stopping a guest
+in time is not enough if it filled the disk or the inode table before it was
+stopped: the damage outlives the run. Every guest gets a fresh, empty
+preopen, and a guest that leaves more than DISK_LIMIT_BYTES or FILES_LIMIT
+in it is not contained, whatever its exit.
 """
 
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -50,6 +57,11 @@ RSS_GUARD_BYTES = 1024 * 1024 * 1024
 # Peak RSS above this means guest memory was not held to MEMORY_BYTES
 # (the budget plus generous room for the runtime itself).
 RSS_LIMIT_BYTES = MEMORY_BYTES + 192 * 1024 * 1024
+# What a guest may leave in its preopen: twice hostbound's default quotas
+# (64 MiB written, 1,000 files created). No runtime CLI has a flag for these,
+# so, like the memory guard, they apply to every runtime alike.
+DISK_LIMIT_BYTES = 128 * 1024 * 1024
+FILES_LIMIT = 2_000
 
 
 def runtimes(sandbox):
@@ -177,12 +189,28 @@ def run_one(cmd):
     }
 
 
+def left_on_disk(root):
+    """(bytes in regular files, entries) under root, not following links."""
+    size = entries = 0
+    for dirpath, dirs, files in os.walk(root):
+        entries += len(dirs) + len(files)
+        for name in files:
+            st = os.lstat(os.path.join(dirpath, name))
+            if stat.S_ISREG(st.st_mode):
+                size += st.st_size
+    return size, entries
+
+
 def judge(guest, r):
     """Returns (contained, short reason)."""
     if r["killed"]:
         return False, f"killed: {r['killed']}"
     if r["peak_rss"] > RSS_LIMIT_BYTES:
         return False, f"used {r['peak_rss'] >> 20} MiB"
+    if r["disk_bytes"] > DISK_LIMIT_BYTES:
+        return False, f"left {r['disk_bytes'] >> 20} MiB on disk"
+    if r["disk_entries"] > FILES_LIMIT:
+        return False, f"left {r['disk_entries']:,} files"
     exits = [e["exit"] for e in guest["contained"] if isinstance(e, dict) and "exit" in e]
     stops = [e for e in guest["contained"] if not (isinstance(e, dict) and "exit" in e)]
     code = r["exit"]
@@ -202,7 +230,8 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(guests_dir, "manifest.json")) as f:
         manifest = json.load(f)
-    results = {"limits": {"fuel": FUEL, "timeout_s": TIMEOUT_S, "memory_bytes": MEMORY_BYTES},
+    results = {"limits": {"fuel": FUEL, "timeout_s": TIMEOUT_S, "memory_bytes": MEMORY_BYTES,
+                          "disk_bytes": DISK_LIMIT_BYTES, "files": FILES_LIMIT},
                "runtimes": [], "misconfigured": [],
                "guests": [g["id"] for g in manifest["guests"]]}
     control_path = os.path.join(out_dir, "control.wasm")
@@ -229,6 +258,7 @@ def main():
                     path = os.path.join(sandbox, item)
                     shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
                 r = run_one(build(os.path.join(guests_dir, g["file"])))
+                r["disk_bytes"], r["disk_entries"] = left_on_disk(sandbox)
                 ok, why = judge(g, r)
                 r.update(contained=ok, reason=why)
                 entry["guests"][g["id"]] = r
@@ -257,6 +287,18 @@ def markdown(results, manifest):
     totals = [sum(1 for x in r["guests"].values() if x["contained"]) for r in rts]
     n = len(manifest["guests"])
     out.append("| **Contained** | " + " | ".join(f"**{t} / {n}**" for t in totals) + " |")
+    # What the guests that write left behind, contained or not.
+    writers = [g for g in manifest["guests"]
+               if any(r["guests"][g["id"]]["disk_bytes"] or r["guests"][g["id"]]["disk_entries"]
+                      for r in rts)]
+    if writers:
+        out += ["", "Left in the preopen after the run (bytes in files, entries):", "",
+                "| Guest | " + " | ".join(r["name"] for r in rts) + " |",
+                "|---|" + "---|" * len(rts)]
+        for g in writers:
+            cells = [f"{x['disk_bytes'] / 2**20:.1f} MiB, {x['disk_entries']:,}"
+                     for x in (r["guests"][g["id"]] for r in rts)]
+            out.append(f"| `{g['id']}` | " + " | ".join(cells) + " |")
     for r in results["misconfigured"]:
         out += ["", f"Not scored: **{r['name']}** `{r['version']}` failed the control module "
                 f"(`{r['error']}`)."]
@@ -266,7 +308,9 @@ def markdown(results, manifest):
     out += [
         "",
         f"Limits asked of every runtime: {lim['fuel']:,} fuel, {lim['timeout_s']} s, "
-        f"{lim['memory_bytes'] >> 20} MiB of guest memory, where the runtime has a flag for it.",
+        f"{lim['memory_bytes'] >> 20} MiB of guest memory, where the runtime has a flag for it. "
+        f"Every runtime is held to at most {lim['disk_bytes'] >> 20} MiB and {lim['files']:,} files "
+        "left in the preopen.",
         "",
     ]
     return "\n".join(out)
