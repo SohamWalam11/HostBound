@@ -17,7 +17,7 @@ use hostbound::{Policy, Sandbox, SandboxState};
 use wasmtime::component::{Component, ResourceTable};
 use wasmtime_wasi::p2::bindings::sync::Command;
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
-use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
+use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 const EMPTY: &str = r#"(module (func (export "_start")))"#;
 
@@ -317,11 +317,178 @@ fn bench_startup_breakdown(c: &mut Criterion) {
     g.finish();
 }
 
+/// Opens `out.bin` in the preopen and writes 1 MiB to it in 256 `fd_write`
+/// calls of 4 KiB, the path the disk quota wraps.
+const DISK_WRITES: &str = r#"(module
+  (import "wasi_snapshot_preview1" "path_open"
+    (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "out.bin")
+  (func (export "_start") (local $fd i32) (local $i i32)
+    ;; O_CREAT | O_TRUNC
+    (if (call $open (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 7) (i32.const 9)
+          (i64.const 0x1fffffff) (i64.const 0x1fffffff) (i32.const 0) (i32.const 16))
+      (then unreachable))
+    (local.set $fd (i32.load (i32.const 16)))
+    (i32.store (i32.const 32) (i32.const 4096))
+    (i32.store (i32.const 36) (i32.const 4096))
+    (loop $l
+      (if (call $write (local.get $fd) (i32.const 32) (i32.const 1) (i32.const 40))
+        (then unreachable))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const 256))))
+    (drop (call $close (local.get $fd)))))"#;
+
+/// What the 0.1.6 additions cost: disk quotas on file writes, a budget shared
+/// across sandboxes on every charge, and a run in a confined worker process.
+fn bench_containment_additions(c: &mut Criterion) {
+    let dir = std::env::temp_dir().join(format!("hostbound-bench-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Disk writes: plain Wasmtime (sync WASI p1, no limits) against hostbound,
+    // whose p1 file writes go through the quota wrappers.
+    let engine = Engine::default();
+    let mut raw_linker: Linker<wasmtime_wasi::p1::WasiP1Ctx> = Linker::new(&engine);
+    wasmtime_wasi::p1::add_to_linker_sync(&mut raw_linker, |s| s).unwrap();
+    let raw = Module::new(&engine, DISK_WRITES).unwrap();
+    let raw_write = || {
+        let ctx = WasiCtxBuilder::new()
+            .preopened_dir(&dir, ".", FsPerms::ReadWrite)
+            .unwrap()
+            .build_p1();
+        let mut store = Store::new(&engine, ctx);
+        let instance = raw_linker.instantiate(&mut store, &raw).unwrap();
+        instance
+            .get_typed_func::<(), ()>(&mut store, "_start")
+            .unwrap()
+            .call(&mut store, ())
+            .unwrap();
+    };
+    let mut p = Policy {
+        timeout_ms: 60_000,
+        ..Policy::default()
+    };
+    p.enable_wasi().preopens.push(hostbound::Preopen {
+        host_path: dir.clone(),
+        guest_path: ".".into(),
+        read_only: false,
+    });
+    let sandbox: Sandbox = Sandbox::new(p).unwrap();
+    let guarded = sandbox.compile(DISK_WRITES.as_bytes()).unwrap();
+    let quota_write = || {
+        let r = sandbox.run(&guarded, "_start", b"", ()).unwrap();
+        assert!(matches!(r.outcome, hostbound::Outcome::Exited(0)), "{r:?}");
+    };
+    raw_write();
+    assert_eq!(
+        std::fs::metadata(dir.join("out.bin")).unwrap().len(),
+        1 << 20
+    );
+    quota_write();
+    assert_eq!(
+        std::fs::metadata(dir.join("out.bin")).unwrap().len(),
+        1 << 20
+    );
+    // The same with Wasmtime's async WASI, which hostbound links so that its
+    // timeout can cancel a waiting call. Separates that cost from the quota's.
+    let mut async_linker: Linker<wasmtime_wasi::p1::WasiP1Ctx> = Linker::new(&engine);
+    wasmtime_wasi::p1::add_to_linker_async(&mut async_linker, |s| s).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let async_write = || {
+        rt.block_on(async {
+            let ctx = WasiCtxBuilder::new()
+                .preopened_dir(&dir, ".", FsPerms::ReadWrite)
+                .unwrap()
+                .build_p1();
+            let mut store = Store::new(&engine, ctx);
+            let i = async_linker
+                .instantiate_async(&mut store, &raw)
+                .await
+                .unwrap();
+            let f = i.get_typed_func::<(), ()>(&mut store, "_start").unwrap();
+            f.call_async(&mut store, ()).await.unwrap();
+        })
+    };
+    async_write();
+    let mut g = c.benchmark_group("disk_write_1mib");
+    g.bench_function("wasmtime", |b| b.iter(raw_write));
+    g.bench_function("wasmtime_async", |b| b.iter(async_write));
+    g.bench_function("hostbound_quota", |b| b.iter(quota_write));
+    g.finish();
+
+    // A shared budget adds an atomic compare-and-swap to every charge and
+    // release; the guest charges and releases one byte per host call.
+    let tick = |mut sandbox: Sandbox<u64>| {
+        sandbox
+            .host_fn(
+                "env",
+                "tick",
+                |mut c: Caller<'_, SandboxState<u64>>| -> wasmtime::Result<()> {
+                    c.data_mut().charge(1)?;
+                    c.data_mut().release(1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        sandbox
+    };
+    let own = tick(Sandbox::new(policy()).unwrap());
+    let mut shared = Sandbox::new(policy()).unwrap();
+    shared.share_budget(hostbound::SharedBudget::new(1 << 30));
+    let shared = tick(shared);
+    let mut g = c.benchmark_group("hostcalls_100k_budget");
+    for (name, sandbox) in [("own_budget", &own), ("shared_budget", &shared)] {
+        let module = sandbox.compile(HOSTCALLS.as_bytes()).unwrap();
+        g.bench_function(name, |b| {
+            b.iter(|| {
+                let r = sandbox.run(&module, "_start", b"", 0).unwrap();
+                assert!(matches!(r.outcome, hostbound::Outcome::Exited(0)));
+            })
+        });
+    }
+    g.finish();
+
+    // A whole run in a confined worker: start the process, confine it,
+    // compile, run, report back. Against compiling and running in process.
+    let exe = std::env::current_exe().unwrap();
+    let sandbox: Sandbox = Sandbox::new(Policy::default()).unwrap();
+    let wasm = wat::parse_str(EMPTY).unwrap();
+    let mut g = c.benchmark_group("run_empty");
+    g.sample_size(20);
+    g.bench_function("in_process_compile_and_run", |b| {
+        b.iter(|| {
+            let m = sandbox.compile(&wasm).unwrap();
+            let r = sandbox.run(&m, "_start", b"", ()).unwrap();
+            assert!(matches!(r.outcome, hostbound::Outcome::Exited(0)));
+        })
+    });
+    g.bench_function("run_isolated", |b| {
+        b.iter(|| {
+            let r = sandbox
+                .run_isolated(&wasm, "_start", b"", &exe, Duration::from_secs(30))
+                .unwrap();
+            assert!(
+                matches!(r.outcome, hostbound::IsolatedOutcome::Exited(0)),
+                "{r:?}"
+            );
+        })
+    });
+    g.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 criterion_group!(
     benches,
     bench,
     bench_components_and_isolation,
-    bench_startup_breakdown
+    bench_startup_breakdown,
+    bench_containment_additions
 );
 
 fn main() {
