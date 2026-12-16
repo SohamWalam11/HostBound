@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use hostbound::{Error, IsolatedOutcome, Policy, Preopen, Sandbox, ViolationKind};
+use hostbound::{Error, IsolatedOutcome, Policy, Preopen, RunWorkers, Sandbox, ViolationKind};
 
 const SECS: Duration = Duration::from_secs(30);
 
@@ -190,5 +190,47 @@ fn main() {
         other => panic!("non-worker accepted: {other:?}"),
     }
     println!("ok: non-worker rejected");
-    println!("run_isolated: 7 passed");
+
+    // 8. Workers started ahead of time: each run gets its own worker, with
+    // the policy and limits of a fresh one.
+    assert!(matches!(RunWorkers::new(&exe, 0), Err(Error::Setup(_))));
+    let workers = RunWorkers::new(&exe, 2).unwrap();
+    let mut with_dir = Policy::default();
+    with_dir.enable_wasi().preopens.push(Preopen {
+        host_path: dir.path().to_path_buf(),
+        guest_path: "/".into(),
+        read_only: true,
+    });
+    let sb: Sandbox = Sandbox::new(with_dir).unwrap();
+    // More runs than waiting workers, so some start while the pool refills.
+    for _ in 0..5 {
+        let r = sb
+            .run_isolated_with(CAT.as_bytes(), "_start", b"", &workers, SECS)
+            .unwrap();
+        assert_eq!(r.outcome, IsolatedOutcome::Exited(0), "{r:?}");
+        assert_eq!(r.stdout, b"hello from the host");
+    }
+    let quick = Policy {
+        timeout_ms: 300,
+        fuel: u64::MAX / 2,
+        ..Policy::default()
+    };
+    let sb: Sandbox = Sandbox::new(quick).unwrap();
+    let r = sb
+        .run_isolated_with(
+            br#"(module (func (export "_start") (loop (br 0))))"#,
+            "_start",
+            b"",
+            &workers,
+            SECS,
+        )
+        .unwrap();
+    assert!(
+        matches!(&r.outcome, IsolatedOutcome::Violation { kind, .. } if *kind == ViolationKind::Timeout),
+        "{r:?}"
+    );
+    assert!(r.elapsed < Duration::from_secs(10), "{r:?}");
+    drop(workers);
+    println!("ok: runs in workers started ahead of time");
+    println!("run_isolated: 8 passed");
 }

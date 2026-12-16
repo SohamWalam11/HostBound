@@ -589,6 +589,19 @@ fn main() {
 process boundary, so the policy must not grant any. From the command line:
 `hostbound run --isolate app.wasm`.
 
+Starting the worker is most of the cost of a small isolated run.
+`RunWorkers` starts workers ahead of time; each still serves one run and
+exits, so no state passes between guests:
+
+```rust
+let workers = hostbound::RunWorkers::new(std::env::current_exe()?, 4)?;
+let report = sandbox.run_isolated_with(&bytes, "_start", b"", &workers, Duration::from_secs(5))?;
+```
+
+A waiting worker confines itself only once it reads its request (on Windows
+it joins its Job Object when taken), and waiting workers are killed when
+`RunWorkers` is dropped.
+
 `hostile::audit_guests(&sandbox, hostile::cve_guests(), ..)` (or
 `hostbound audit --cves`) runs regression guests for published Wasmtime
 vulnerabilities: CVE-2023-26489 (a 35-bit address on x86_64), CVE-2024-51745
