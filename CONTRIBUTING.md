@@ -58,3 +58,8 @@ Semantic versioning. While the version is `0.x`:
 6. `cargo publish --dry-run`, then review the packaged file list.
 7. Tag `vX.Y.Z`, push the tag, and run `cargo publish`.
 8. Create the GitHub release from the CHANGELOG section.
+
+The Python package (`python/`) has its own version. To release it, bump
+`version` in `python/Cargo.toml`, then tag `python-vX.Y.Z` with the same
+version and push the tag. The Python workflow builds the wheels and the
+sdist and publishes them to PyPI; it refuses a tag that does not match.
