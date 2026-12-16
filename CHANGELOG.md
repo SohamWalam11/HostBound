@@ -100,6 +100,10 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   code-generation bugs (GHSA-wpp4-fx5c-2pjv, GHSA-grwg-pjfq-cww7).
 - `wiggle` is required as `51` instead of `=51.0.0`. The exact pin held
   Wasmtime at 51.0.0 for every crate that depends on hostbound.
+- serde_json 1.0.157 or later. Earlier versions can overflow the stack
+  parsing untrusted input (RUSTSEC-2026-0650), which the MCP server does with
+  every request, and skip validation of a `RawValue` read from a map
+  (RUSTSEC-2026-0649).
 - A new Audit workflow checks the shipped lockfiles against the RustSec
   database on every change and weekly.
 
