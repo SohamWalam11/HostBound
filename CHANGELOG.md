@@ -6,14 +6,74 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
-Faster runs and compiles, with every default limit and outcome unchanged.
-
-### Changed
-
-- Core modules are linked once at compile time (`InstancePre`), so each
-  run skips resolving imports. Components already worked this way.
-
 ### Added
+
+- `Tainted<T>`: guest-supplied values that must be checked (`verify`,
+  `below`) or explicitly released (`into_unverified`) before use.
+  `read_guest` and `read_guest_str` return guest bytes as `Tainted`;
+  `write_guest_bytes` copies results back with bounds checks.
+- `Sandbox::fuzz_host_fns`: runs every granted host function from generated
+  guests with edge-case arguments and reports panics and blocking, with a
+  seed for replay.
+- `Sandbox::run_isolated`: compiles and runs a module in a worker process
+  confined by the OS (Landlock and seccomp on Linux, a Job Object on
+  Windows), so a Wasmtime bug reaches the worker, not the host.
+  `hostbound run --isolate` in the CLI.
+- `hostile::cve_guests` and `audit_cves` (`hostbound audit --cves`):
+  regression guests for CVE-2023-26489, CVE-2024-51745 and CVE-2025-53901.
+  `wasm-hostile` 0.1.1 adds `cve_guests` and `audit_guests_with`.
+- `hostile::resource_guests` (`hostbound audit --resource`,
+  `wasm-hostile export <dir> --suite resource`): the host resource-isolation
+  attacks of Yu et al. (USENIX Security 2025), one guest per attack of the
+  paper's evaluation (sync, file-operation, read and write floods, disk and
+  inode exhaustion, device reads, packet floods, thread spawning). hostbound
+  contains all 9 under the default policy.
+- `hostile::spec_guests` (`hostbound audit --spec`, `--suite spec`): every
+  `assert_exhaustion` case of the WebAssembly spec test suite (Apache-2.0,
+  vendored unmodified). hostbound contains all 7. The Scoreboard runs both
+  suites under every runtime.
+- `scoreboard/real_programs.py`: runs the WASI test suite's 72 prebuilt
+  programs and two interpreters under the default policy and plain Wasmtime
+  to count false positives (0 of 72; both interpreters need a larger
+  policy). The Scoreboard workflow runs it.
+- `hostbound run` gives the guest `argv[0]` (the module's file name) even
+  without guest arguments, as Wasmtime does. Programs that check their
+  argument count failed before.
+- `SharedBudget` and `Sandbox::share_budget`: one byte budget for the runs
+  of many sandboxes together, as a cgroup bounds processes. Runs that would
+  exceed it stop with `Violation::SharedBudget`; every run returns what it
+  held when it ends. Proved with the other budget invariants.
+- Disk quotas for WASI preview 1 guests: `WasiPolicy::max_bytes_written`
+  (default 64 MiB) and `max_files_created` (default 1,000) per run. Writes and
+  creates past them fail with `EDQUOT`. Before this, a guest could write 1 GiB
+  to a writable preopen within the 5 s timeout. Components are not covered
+  yet. Whether a descriptor is a regular file is remembered until the
+  descriptor table changes, so quota'd writes cost the same as Wasmtime's:
+  asking on every write made 4 KiB writes to a file about twice as slow.
+- Benchmarks `disk_write_1mib`, `hostcalls_100k_budget` (own against shared
+  budget) and `run_empty` (in process against `run_isolated`).
+- `hostile::audit_guests` runs any guest list through a sandbox; it replaces
+  `audit_cves`.
+- `Policy::clock_resolution_ns`: coarse, jittered WASI clocks against
+  timing side channels. `hostile::timer_resolution` measures the finest timer
+  a guest can build; `hostbound audit` prints it.
+- `infer::Capabilities::integrity` and matching notes: whether a module makes
+  indirect calls, exports its memory or keeps a stack in linear memory, the
+  features that let memory bugs inside the guest change its output.
+- Differential testing: `wasm-hostile generate` (`differential_guest` in
+  the library) writes random, deterministic guests that mix memory and table
+  growth, accesses at the edge of memory, indirect calls, traps and WASI
+  calls. `scoreboard/differential.py` runs them under every runtime on PATH
+  and reports any guest on which the runtimes disagree; the Scoreboard
+  workflow runs 300 of them.
+- MCP server (`hostbound mcp`):
+  - `run_wasm` takes `grants`, to narrow the server's directories (optionally
+    to read-only) and network grants for one call, and `seed`, to run
+    deterministically.
+  - Results mark guest output as untrusted (`provenance`).
+  - With `--key`, every result carries a signed receipt (`hostbound
+    verify`). A call with `seed` also returns a trace that `hostbound
+    replay` repeats exactly.
 
 - `Policy::instance_pool`: keep async stacks and instance slots for that
   many concurrent runs in a Wasmtime pooling allocator. Off by default
@@ -30,6 +90,33 @@ Faster runs and compiles, with every default limit and outcome unchanged.
   baseline compiler, which compiles faster and runs slower.
 - Compile workers build the same engine as the sandbox (stack limit, CPU
   limit and compiler), so `compile_isolated` works with every mode.
+
+- Kani proofs (`src/proofs.rs`, `.github/workflows/kani.yml`) for four
+  invariants:
+  - the memory budget never exceeds its limit;
+  - growth past a declared maximum is refused uncharged;
+  - `Policy::validate` reports exactly the bad numeric fields;
+  - MCP requests cannot raise the ceiling's limits.
+
+  The same harnesses run as randomized tests under `cargo test`.
+
+### Fixed
+
+- `memory.grow` and `table.grow` past the memory's or table's own declared
+  maximum now return -1, as the spec says and other runtimes do. They used to
+  stop the guest with a memory budget or table limit violation. Found by the
+  differential guests.
+
+### Changed
+
+- Core modules are linked once at compile time (`InstancePre`), so each
+  run skips resolving imports. Components already worked this way.
+- WASI clocks step every 100 µs by default (`clock_resolution_ns`). Set it
+  to `None` for the previous full-precision clocks.
+
+### Changed
+
+- The CLI is published to crates.io: `cargo install hostbound-cli`.
 
 ## [0.1.5]
 

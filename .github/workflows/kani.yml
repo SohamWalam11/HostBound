@@ -1,0 +1,48 @@
+name: Kani
+
+# Model-checks the harnesses in src/proofs.rs and cli/src/mcp.rs: the memory
+# budget stays within its limit, runs sharing a SharedBudget never hold more
+# than its limit together, growth past a declared maximum is refused
+# uncharged, `Policy::validate` reports exactly the bad numeric fields, and an
+# MCP request never raises a ceiling limit. The same harnesses run as
+# randomized tests in the normal test suite.
+#
+# One job per harness, each with its own timeout, so a slow proof is reported
+# as slow instead of hiding the results of the others.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/proofs.rs"
+      - "src/budget.rs"
+      - "src/policy.rs"
+      - "cli/src/mcp.rs"
+      - ".github/workflows/kani.yml"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  kani:
+    name: kani (${{ matrix.harness }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: hostbound, harness: "proofs::budget_stays_within_its_limit" }
+          - { package: hostbound, harness: "proofs::shared_budget_bounds_runs_together" }
+          - { package: hostbound, harness: "proofs::growth_past_the_declared_maximum_is_refused_uncharged" }
+          - { package: hostbound, harness: "proofs::validate_reports_exactly_the_bad_numeric_fields" }
+          - { package: hostbound-cli, harness: "proofs::" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+      - name: Prove
+        run: cargo kani -p ${{ matrix.package }} --harness "${{ matrix.harness }}"

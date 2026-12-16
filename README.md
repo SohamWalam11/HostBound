@@ -178,6 +178,28 @@ module, so a rejected flag cannot pass for containment. Full table and rules:
 
 The workflow runs monthly, so new runtime releases show up here.
 
+### Real programs: what the defaults break
+
+Strict defaults are only useful if legitimate code still runs.
+[`scoreboard/real_programs.py`](scoreboard/real_programs.py) runs the 72
+prebuilt `wasm32-wasip1` programs of the
+[WASI test suite](https://github.com/WebAssembly/wasi-testsuite) (Rust, C and
+AssemblyScript, each with its expected exit code and output) and two
+interpreters, under hostbound's default policy and under plain Wasmtime.
+Results on Windows, release build
+([`scoreboard/REAL_PROGRAMS.md`](scoreboard/REAL_PROGRAMS.md)):
+
+| Programs | Result |
+|---|---|
+| WASI test suite, 72 programs | 67 pass under both, **0 fail only under hostbound**, 5 fail under both (symlinks need a Windows privilege) |
+| Python 3.12 (25 MiB module) | refused by the defaults: needs `max_module_bytes` 64 MiB and more than 500M fuel |
+| Ruby 3.2 slim | refused by the defaults: peaks at 79 MiB, over the 64 MiB budget |
+
+The defaults fit plugins and small tools. Full language runtimes need a
+larger policy, which hostbound names in its refusal. The run also found a CLI
+bug, now fixed: without guest arguments the guest got no `argv[0]`. The
+Scoreboard workflow repeats this run on Linux.
+
 ## What it adds on top of Wasmtime
 
 1. **A validated `Policy` with strict defaults.** It sets every relevant
@@ -187,7 +209,12 @@ The workflow runs monthly, so new runtime releases show up here.
 2. **One shared byte budget.** Guest memory growth, table growth and the
    bytes your host functions keep for the guest (`SandboxState::charge`)
    draw from one quota. Wasmtime's `ResourceLimiter` cannot see host
-   allocations, and `StoreLimits` caps each memory separately.
+   allocations, and `StoreLimits` caps each memory separately. A
+   `SharedBudget` given to several sandboxes (`Sandbox::share_budget`)
+   bounds all their runs together, so a thousand sandboxes of 64 MiB each
+   cannot take 64 GiB of host memory; a run that would push the total past
+   it stops with `Violation::SharedBudget`, and every run returns what it
+   held when it ends. `run_isolated` reserves its whole budget up front.
 3. **A timeout that also stops blocked WASI calls.** Fuel only interrupts
    guest code. `hostbound` runs WASI asynchronously and drops a
    waiting host call when the deadline passes.
@@ -211,7 +238,7 @@ assert!(report.passed(), "{report}");
 The `hostbound` command runs a module under a policy without writing any Rust:
 
 ```sh
-cargo install --git https://github.com/SohamWalam11/HostBound hostbound-cli
+cargo install hostbound-cli
 # or: docker run --rm -i -v "$PWD:/work" ghcr.io/sohamwalam11/hostbound run app.wasm
 
 hostbound run app.wasm --wasi --dir ./data:/data -- arg1 < input.txt
@@ -281,6 +308,27 @@ With Docker, use `"command": "docker"` and
 `"args": ["run", "--rm", "-i", "ghcr.io/sohamwalam11/hostbound", "mcp"]`.
 Pass `--policy policy.toml` to set the ceiling.
 
+### Per-call grants, provenance, receipts and replay
+
+- **Per-call grants.** A `run_wasm` call can take `grants` to use only part
+  of the ceiling, for example `{"dirs": ["/data:ro"], "network": []}`. The
+  guest then sees `/data`, read-only, and none of the server's other
+  directories or network grants. Naming anything the ceiling does not grant
+  is an error. A call without `grants` gets the whole ceiling, as before.
+- **Provenance.** Results label stdout and stderr as untrusted guest output
+  (`structuredContent.provenance`, with the module's SHA-256). This lets an
+  agent treat what a guest prints as data, not as instructions.
+- **Receipts.** Start the server with `hostbound mcp --key mcp.key` (a key
+  from `hostbound keygen`). Every `run_wasm` result then carries
+  `structuredContent.receipt`, the same signed receipt as
+  `hostbound run --receipt`. Save it as JSON and check it with
+  `hostbound verify receipt.json --public-key <hex> --module app.wasm`.
+- **Replay.** A call with `seed` runs in deterministic mode (clocks and
+  randomness come from the seed). Its result carries
+  `structuredContent.trace`, the same trace as `hostbound run --record`.
+  `hostbound replay trace.json app.wasm` repeats the run and reports any
+  difference in outcome, output or fuel.
+
 ## Python
 
 ```sh
@@ -299,19 +347,36 @@ The GIL is released while the guest runs. See [`python/`](python/README.md).
 
 ## Host functions
 
-Host functions run outside the sandbox. Grant them explicitly, read guest
-memory through `read_guest_bytes`, which is size-capped, and charge
-anything you keep:
+Host functions run outside the sandbox, and every argument the guest passes
+them is chosen by an attacker. Grant them explicitly, read guest memory with
+`read_guest`, which is size-capped and bounds-checked and returns the bytes as
+`Tainted`, check before you use, and charge anything you keep:
 
 ```rust
 policy.allow_host_import("host", "log");
 let mut sandbox = Sandbox::<Vec<String>>::new(policy)?;
 sandbox.host_fn("host", "log", |mut caller: Caller<'_, SandboxState<Vec<String>>>, ptr: u32, len: u32| {
-    let bytes = read_guest_bytes(&mut caller, ptr, len)?;   // <= max_hostcall_bytes
-    caller.data_mut().charge(bytes.len() as u64)?;         // counts against the budget
-    caller.data_mut().data_mut().push(String::from_utf8_lossy(&bytes).into());
+    let text = read_guest_str(&mut caller, ptr, len)?      // <= max_hostcall_bytes, UTF-8
+        .verify(|s| if s.chars().all(|c| !c.is_control()) { Ok(s) } else { Err(wasmtime::Error::msg("control characters")) })?;
+    caller.data_mut().charge(text.len() as u64)?;          // counts against the budget
+    caller.data_mut().data_mut().push(text);
     Ok(())
 })?;
+```
+
+`Tainted<T>` has no `Deref`: a guest value comes out only through `verify`,
+which runs your check, or `into_unverified`, which makes skipping the check
+visible in review. `Tainted::new(i).below(n)?` checks an index.
+`write_guest_bytes` copies results back with the same bounds checks.
+
+Then fuzz them. `fuzz_host_fns` generates guests that call every granted host
+function with hostile arguments (0, -1, type extremes, the last bytes of
+memory, NaN) and reports panics and functions that block past the deadline.
+The same seed gives the same guests:
+
+```rust
+let report = sandbox.fuzz_host_fns(500, /* seed */ 1, Vec::new)?;
+assert!(report.passed(), "{report}");
 ```
 
 See [`examples/plugin_host.rs`](examples/plugin_host.rs) for a complete
@@ -363,6 +428,21 @@ On the command line:
 ```sh
 hostbound run app.wasm --net 10.0.0.5:443 --net-max-uses 20 --net-per-second 5 --net-log
 ```
+
+## Timing side channels
+
+Spectre and cache attacks time single memory accesses, so they need a timer
+that resolves tens of nanoseconds. A guest here has no threads to build one
+from, which leaves the WASI clocks, and `Policy::clock_resolution_ns` coarsens
+those: by default both clocks step every 100 µs (what browsers give untrusted
+scripts), and each step happens at a secret random point inside its interval,
+which defeats "clock edge" tricks that recover precision from a rounded clock.
+Set it to `None` for the host's full precision.
+
+`hostile::timer_resolution(&sandbox, data)` measures the finest step a guest
+actually sees (`hostbound audit` prints it). Cranelift's Spectre mitigations
+for heap and table accesses are on by default and hostbound never turns them
+off.
 
 ## Reproducible runs
 
@@ -443,8 +523,8 @@ fn main() {
 ```
 
 The worker returns a precompiled artifact over a pipe; the parent checks
-imports as usual. Loading the artifact is the crate's single `unsafe` block
-(`src/isolated.rs`, with its justification). A program that does not call
+imports as usual. Loading the artifact is one of the crate's two audited
+`unsafe` blocks (`src/isolated.rs`, with its justification). A program that does not call
 `compile_worker` is detected and refused, never trusted.
 
 Starting a process costs milliseconds per compile. `CompileWorker` keeps one
@@ -473,10 +553,78 @@ modules, when those sources don't trust each other.
   - host allocations nobody charges
   - compile time, unless you use `compile_isolated`
   - a worker's memory while compiling: set an OS limit on it
-  - Wasmtime bugs
-  - side channels
+  - Wasmtime bugs, unless you use `run_isolated` (below)
+  - side channels (made hard, not prevented: see "Timing side channels")
+  - memory bugs *inside* the guest: a buffer overflow in a C guest still
+    works in linear memory and can forge its output. Treat guest output as
+    untrusted input; `hostbound infer` warns when a module is built that way
 
   If those matter, add OS isolation (process, seccomp, container, cgroup).
+
+## Running untrusted modules in a confined worker
+
+`compile_isolated` keeps a hostile compile out of your process.
+`run_isolated` keeps the whole run out. A worker process (your own program)
+confines itself, compiles and runs the module under the same policy, and
+sends the report back. A guest that escapes Wasmtime through a runtime bug
+lands in a disposable, confined process, and you see `WorkerDied`:
+
+```rust
+fn main() {
+    hostbound::compile_worker();          // first line: makes this program a worker
+    // ...
+    let exe = std::env::current_exe()?;
+    let report = sandbox.run_isolated(&bytes, "_start", b"", &exe, Duration::from_secs(5))?;
+    println!("{:?} under {:?}", report.outcome, report.confinement);
+}
+```
+
+| OS | Confinement |
+|---|---|
+| Linux | Landlock: only the preopens are visible (kernel 5.13+). seccomp: no new processes, `ptrace`, mounts, namespaces, BPF, `io_uring` or kernel modules, and no sockets without network grants. |
+| Windows | Job Object: committed memory capped at the budget + 512 MiB, no child processes, killed with the job. |
+| macOS | Process boundary only. |
+
+`report.confinement` lists what was in force. Host functions cannot cross the
+process boundary, so the policy must not grant any. From the command line:
+`hostbound run --isolate app.wasm`.
+
+`hostile::audit_guests(&sandbox, hostile::cve_guests(), ..)` (or
+`hostbound audit --cves`) runs regression guests for published Wasmtime
+vulnerabilities: CVE-2023-26489 (a 35-bit address on x86_64), CVE-2024-51745
+(Windows device names) and CVE-2025-53901 (a host panic after `fd_renumber`).
+
+`hostile::resource_guests()` (or `hostbound audit --resource`) are the host
+resource-isolation attacks of Yu et al., *Exploring and Exploiting the
+Resource Isolation Attack Surface of WebAssembly Containers* (USENIX Security
+2025), a suite written by others. There is one guest per attack in the
+paper's evaluation (its Tables 2 to 4) and discussion: `sync-flood`,
+`file-churn`, `read-flood`, `small-write-flood`, `disk-fill`, `inode-flood`,
+`device-read`, `packet-flood` and `thread-spawn-flood`. hostbound contains
+all nine under the default policy:
+- the timeout stops the sync, read and small-write floods;
+- the disk quotas below stop `disk-fill`, `inode-flood` and `file-churn`
+  (without them, `disk-fill` wrote 1 GiB in 2.7 s and `inode-flood` left
+  4,933 files before the 5 s timeout);
+- no device or socket is reachable through a preopen;
+- the thread guest is refused because shared memories are not compiled in.
+
+`hostile::spec_guests()` (or `hostbound audit --spec`) are every
+`assert_exhaustion` case of the WebAssembly spec test suite: runaway direct,
+mutual and indirect recursion, a recursive factorial of 2^30, and functions
+with more than a page of locals that must not skip the stack guard page.
+hostbound stops all seven with `StackOverflow`. The Scoreboard runs both
+suites under every runtime.
+
+**Disk quotas.** A timeout bounds how long a guest runs, not what it leaves
+on disk. `wasi.max_bytes_written` (64 MiB by default) and
+`wasi.max_files_created` (1,000) cap what a WASI preview 1 guest may write to
+and create in its preopens over one run. A write or create that would go over
+does nothing and returns `EDQUOT`, as on a full disk. Bytes count as written,
+not as net size, and every file created counts even if it is later removed.
+Stdout and stderr have their own limits. WASI 0.2 components are not covered
+yet: give a component a writable directory only on a file system with its own
+quota.
 - **Randomized testing:** `tests/random_guests.rs` generates valid modules
   with `wasm-smith` and checks the budget and timeout hold for every one. 400
   cases passed; CI runs 60.
@@ -551,6 +699,42 @@ Fuel is the largest cost on tight loops. It buys a deterministic CPU bound.
 The per-run cost matters only above tens of thousands of runs per second.
 A fresh compile worker costs 5–13 ms per module; a reused one costs about
 as much as compiling in process.
+
+### Many guests per process: `Policy::instance_pool`
+
+`Policy::instance_pool = n` (off by default) gives core modules Wasmtime's
+pooling allocator, with `n` slots sized from the policy: each holds the
+policy's memories, tables and one async stack, and a slot's memory is the
+byte budget rounded up to a page. Memories and tables are reserved once and
+reused, zeroed, by later runs, instead of being mapped and unmapped on every
+run. The audit suites give the same results as with the default allocator:
+- A module whose memories or tables a slot cannot hold, a sandbox with
+  custom host functions and components use per-run allocation as before, so
+  their outcomes do not change.
+- When all `n` slots are busy, a run waits for one before its timeout
+  starts. The guest is not blamed for the wait.
+
+The cost is address space: each slot reserves about 4 GiB plus guard pages
+per memory on 64-bit hosts, even when idle. Almost none of that is
+committed.
+
+Measured on Windows, `startup` in `cargo bench --bench overhead` (empty
+module, hostbound 0.1.4):
+
+| Plain Wasmtime | `Sandbox::new` | pooled |
+|---|---|---|
+| 4.2 µs | 53.6 µs | 52.9 µs |
+
+On Windows the pool barely changes startup. Most of the per-run cost is
+the async fiber stack, and Windows fibers are allocated by the OS, so
+Wasmtime cannot pool them. On Linux the pool reuses fiber stacks as well,
+which is where the startup cost goes (see the breakdown above).
+`.github/workflows/bench.yml` measures it there.
+
+Snapshotting a guest after its initialization (as Wizer does) cuts startup
+further for guests with expensive setup. hostbound does not build snapshots
+itself. A module snapshotted by `wizer` is an ordinary module and runs
+unchanged.
 
 ## Status
 

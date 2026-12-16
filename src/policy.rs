@@ -88,6 +88,15 @@ pub struct Policy {
     /// run. Not suitable for guests that need real secrets.
     pub deterministic_seed: Option<u64>,
 
+    /// Resolution of the WASI clocks the guest sees, in nanoseconds. With
+    /// `Some(res)` both clocks advance in steps of `res`, at secretly jittered
+    /// moments, so a guest cannot build the fine timer that timing side
+    /// channels (Spectre, cache attacks) need. The default, 100 µs, matches
+    /// what browsers give untrusted scripts. `None` gives the host's full
+    /// precision. Ignored when [`Policy::deterministic_seed`] is set, whose
+    /// virtual clocks leak no host timing at all.
+    pub clock_resolution_ns: Option<u64>,
+
     /// Reuse compiled code across processes through Wasmtime's on-disk
     /// compilation cache, in the user's cache directory (the same cache and trust
     /// model as the `wasmtime` CLI), keyed by module contents and engine
@@ -174,6 +183,14 @@ pub struct WasiPolicy {
     pub max_random_bytes: u64,
     /// Largest single file read or write buffer the host allocates, in bytes.
     pub max_io_bytes: usize,
+    /// Bytes a WASI preview 1 guest may write to files in its preopens over
+    /// one run, counted as written (rewriting a block counts again). A write
+    /// that would exceed it fails with `EDQUOT`. Stdout and stderr are not
+    /// counted; they have their own limits.
+    pub max_bytes_written: u64,
+    /// Files, directories and links a WASI preview 1 guest may create in its
+    /// preopens over one run. Creating more fails with `EDQUOT`.
+    pub max_files_created: u64,
     /// Network destinations a WASI 0.2 component may use. Empty (the default)
     /// means no network: `wasi:sockets` still links, but every socket
     /// operation fails. Each entry is an address or CIDR block with an optional
@@ -221,6 +238,7 @@ impl Default for Policy {
             allowed_host_imports: BTreeSet::new(),
             wasi: None,
             deterministic_seed: None,
+            clock_resolution_ns: Some(100_000),
             compile_cache: false,
             cpu_limit: CpuLimit::Fuel,
             compiler: Compiler::Cranelift,
@@ -239,6 +257,8 @@ impl Default for WasiPolicy {
             max_resources: 256,
             max_random_bytes: 64 * 1024,
             max_io_bytes: 64 * 1024,
+            max_bytes_written: 64 * 1024 * 1024,
+            max_files_created: 1_000,
             network: Vec::new(),
             allow_name_lookup: false,
         }
@@ -246,10 +266,10 @@ impl Default for WasiPolicy {
 }
 
 /// Upper bound for [`Policy::timeout_ms`]: one hour.
-const MAX_TIMEOUT_MS: u64 = 60 * 60 * 1000;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 /// Bounds for [`Policy::max_wasm_stack_bytes`].
-const MIN_STACK: usize = 16 * 1024;
-const MAX_STACK: usize = 64 * 1024 * 1024;
+pub(crate) const MIN_STACK: usize = 16 * 1024;
+pub(crate) const MAX_STACK: usize = 64 * 1024 * 1024;
 /// Upper bound for [`Policy::instance_pool`]. Each slot reserves virtual
 /// address space, so a larger pool could exhaust it.
 const MAX_POOL: u32 = 1024;
@@ -273,37 +293,51 @@ impl Policy {
         self
     }
 
+    /// Each numeric field with whether its value is out of range, in the
+    /// order [`validate`](Self::validate) reports them. Kept free of strings
+    /// so the proofs can check it for every value.
+    pub(crate) fn numeric_checks(&self) -> [(&'static str, bool); 8] {
+        [
+            ("fuel", self.fuel == 0),
+            (
+                "timeout_ms",
+                self.timeout_ms == 0 || self.timeout_ms > MAX_TIMEOUT_MS,
+            ),
+            ("memory_budget_bytes", self.memory_budget_bytes < WASM_PAGE),
+            ("max_instances", self.max_instances == 0),
+            (
+                "max_wasm_stack_bytes",
+                !(MIN_STACK..=MAX_STACK).contains(&self.max_wasm_stack_bytes),
+            ),
+            ("max_module_bytes", self.max_module_bytes == 0),
+            ("clock_resolution_ns", self.clock_resolution_ns == Some(0)),
+            ("max_hostcall_bytes", self.max_hostcall_bytes == 0),
+        ]
+    }
+
     /// Checks every field and returns all problems found, not just the first.
     pub fn validate(&self) -> Result<(), PolicyError> {
         let mut problems = Vec::new();
         let mut bad = |field: &'static str, msg: String| problems.push((field, msg));
 
-        if self.fuel == 0 {
-            bad("fuel", "must be greater than 0".into());
-        }
-        if self.timeout_ms == 0 || self.timeout_ms > MAX_TIMEOUT_MS {
-            bad(
-                "timeout_ms",
-                format!("must be between 1 and {MAX_TIMEOUT_MS}"),
-            );
-        }
-        if self.memory_budget_bytes < WASM_PAGE {
-            bad(
-                "memory_budget_bytes",
-                format!("must be at least one Wasm page ({WASM_PAGE} bytes)"),
-            );
-        }
-        if self.max_instances == 0 {
-            bad("max_instances", "must be at least 1".into());
-        }
-        if !(MIN_STACK..=MAX_STACK).contains(&self.max_wasm_stack_bytes) {
-            bad(
-                "max_wasm_stack_bytes",
-                format!("must be between {MIN_STACK} and {MAX_STACK}"),
-            );
-        }
-        if self.max_module_bytes == 0 {
-            bad("max_module_bytes", "must be greater than 0".into());
+        for (field, out_of_range) in self.numeric_checks() {
+            if out_of_range {
+                let rule = match field {
+                    "timeout_ms" => format!("must be between 1 and {MAX_TIMEOUT_MS}"),
+                    "memory_budget_bytes" => {
+                        format!("must be at least one Wasm page ({WASM_PAGE} bytes)")
+                    }
+                    "max_instances" => "must be at least 1".into(),
+                    "max_wasm_stack_bytes" => {
+                        format!("must be between {MIN_STACK} and {MAX_STACK}")
+                    }
+                    "clock_resolution_ns" => {
+                        "must be at least 1 (or None for full precision)".into()
+                    }
+                    _ => "must be greater than 0".into(),
+                };
+                bad(field, rule);
+            }
         }
         if self.compile_cache && !cfg!(feature = "cache") {
             bad(
@@ -325,9 +359,6 @@ impl Policy {
         }
         if self.instance_pool > MAX_POOL {
             bad("instance_pool", format!("must be at most {MAX_POOL}"));
-        }
-        if self.max_hostcall_bytes == 0 {
-            bad("max_hostcall_bytes", "must be greater than 0".into());
         }
         for (module, name) in &self.allowed_host_imports {
             if module.is_empty() || name.is_empty() {

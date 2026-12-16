@@ -17,7 +17,7 @@ members = [".", "wasm-hostile", "cli"]
 exclude = ["python"]
 
 [dependencies]
-wasm-hostile = { version = "0.1", path = "wasm-hostile", default-features = false }
+wasm-hostile = { version = "0.1.1", path = "wasm-hostile", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
 sha2 = { version = "0.11", optional = true }
@@ -28,6 +28,8 @@ wasmparser = { version = "0.263", default-features = false, features = ["std", "
 tokio = { version = "1.51", default-features = false, features = ["rt", "time", "net", "sync"] }
 wasmtime = { version = "51", default-features = false, features = ["async", "cranelift", "runtime", "std", "wat", "parallel-compilation", "pooling-allocator"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p1", "p2"] }
+# The guest-memory types of wasmtime-wasi's preview 1 functions (disk quotas).
+wiggle = { version = "=51.0.0", default-features = false, features = ["wasmtime"] }
 
 [features]
 default = []
@@ -58,9 +60,24 @@ harness = false
 name = "isolated"
 harness = false
 
+[[test]]
+name = "run_isolated"
+harness = false
+
 [lints.rust]
-# One audited exception: loading a compile worker's artifact (src/isolated.rs).
+# Audited exceptions: loading a compile worker's artifact (src/isolated.rs) and
+# the Windows Job Object calls that confine run workers (src/confine.rs).
 unsafe_code = "deny"
+# `cargo kani` sets `cfg(kani)` (src/proofs.rs).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+libc = "0.2"
+seccompiler = "0.5"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
 
 # `missing_docs` and the no-panic lints (`unwrap_used`, `expect_used`,
 # `panic`) are set in src/lib.rs so they cover library code only, not tests,

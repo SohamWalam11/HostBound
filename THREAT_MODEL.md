@@ -11,8 +11,8 @@ does the protecting, and what it does not cover.
 | Guest module bytes | **No** | Assumed written by an attacker. |
 | Guest stdin | Yes | You choose it. |
 | `Policy` | Yes | Written by you. It is validated for mistakes, not for malice. |
-| Host functions you register | Yes, and they are a risk | They run outside the sandbox with full process rights. |
-| `hostbound` | Yes | About 1.8k lines in `src/` (including unit tests and the hostile suite), `unsafe_code = "forbid"`. |
+| Host functions you register | Yes, and they are a risk | They run outside the sandbox with full process rights. Every argument and every byte they read from the guest is attacker-chosen: `Tainted`, `read_guest` and `Sandbox::fuzz_host_fns` help (see below). |
+| `hostbound` | Yes | `unsafe_code = "deny"` with two audited exceptions: loading a compile worker's artifact (`src/isolated.rs`) and the Windows Job Object calls (`src/confine.rs`). |
 | Wasmtime, Cranelift, `wasmtime-wasi` | Yes | The isolation itself comes from here. |
 | OS, hardware | Yes | |
 
@@ -44,9 +44,22 @@ property.
    - the module size cap, checked before compilation
    - the Tokio timeout that cancels a WASI host call that is waiting
    - `read_guest_bytes` size and bounds checks
-4. **OS or container level: not provided.** Anything that must hold even if
-   Wasmtime has a bug needs process isolation: seccomp, a container, a VM,
-   cgroups for memory, and rlimits.
+4. **OS level: `Sandbox::run_isolated` only.** Anything that must hold even if
+   Wasmtime has a bug needs process isolation. `run_isolated` compiles and
+   runs the guest in a worker process and confines it:
+   - Linux: Landlock limits the filesystem to the preopens (kernel 5.13+,
+     best effort); a seccomp deny list refuses new processes, `ptrace`,
+     cross-process memory access, kernel modules, mounts, namespaces, BPF,
+     `io_uring` and, without network grants, sockets.
+   - Windows: a Job Object caps committed memory (budget + 512 MiB),
+     forbids child processes and kills the worker with the job.
+   - macOS: the process boundary only.
+
+   `RunReport` cannot be returned across the boundary, so custom host
+   functions are not supported there. The seccomp filter is a deny list, not
+   an allow list, and Linux workers get no memory cap (Wasmtime's address
+   space reservations rule out `RLIMIT_AS`): put them in a cgroup. A VM is
+   still the strongest boundary.
 
 ## Threats
 
@@ -76,11 +89,40 @@ property.
 | Malformed binary | Wasmtime validation | Wasmtime (2) | `malformed-module` |
 | Guest trap crashing the host | Traps are values, not panics | Wasmtime (2) | `unreachable`, `out-of-bounds-load` |
 
+## What is proved
+
+Some invariants are checked with Kani, which considers every possible
+input, not a sample. The harnesses are in `src/proofs.rs` and `cli/src/mcp.rs`;
+`.github/workflows/kani.yml` runs them:
+- The memory budget never goes above its limit or below zero, for any
+  sequence of charges and releases. `peak` stays between current use and the
+  limit.
+- Growth past a memory's or table's own maximum is refused without charging
+  the budget.
+- `Policy::validate` reports a numeric field if and only if its value is out
+  of range, and reports every bad field at once.
+- A limit in an MCP request never raises the server's ceiling.
+
+What is proved is the Rust logic, not Wasmtime or the compiled code.
+Kani does not run on Windows. There, `cargo test` runs the same harnesses
+on random inputs, weighted toward boundary values.
+
 ## Not covered
 
 - **A custom host function that blocks its thread** (synchronous I/O, a lock,
   `thread::sleep`) cannot be interrupted. The timeout fires only after it
   returns. Keep host functions short and non-blocking.
+  `Sandbox::fuzz_host_fns` reports host functions that run past the deadline.
+- **A host function that trusts guest values.** Pointers, lengths, indices
+  and bytes from the guest are chosen by the attacker (the "tainted data"
+  problem of RLBox, USENIX Security 2020). hostbound gives you the tools but
+  cannot check your logic: `Tainted<T>` has no `Deref`, so using a guest
+  value needs `verify` (with a check) or `into_unverified` (visible in
+  review); `read_guest`/`read_guest_str`/`write_guest_bytes` check bounds,
+  overflow and size; `Sandbox::fuzz_host_fns` calls each host function with
+  edge-case arguments and reports panics. Double fetches cannot come from the
+  guest: shared memories are not compiled in, so guest memory does not change
+  during a host call. Read each range once and check the copy.
 - **A host function that allocates without calling `charge`** is invisible
   to the budget. `hostbound` cannot see allocations it is not told about.
 - **Host memory Wasmtime uses for its own bookkeeping** is not counted
@@ -137,6 +179,23 @@ property.
   timeout alone, at a loop head or function entry after the next epoch tick
   (1 ms). There is no instruction count, so the stopping point and
   `fuel_consumed` (always `0`) say nothing about cost.
+- **Memory safety inside the guest.** The sandbox keeps a guest away from
+  the host, not from itself. Linear memory has no guard pages between
+  objects, no stack canaries and no ASLR, so a buffer overflow in C, C++ or
+  unsafe Rust compiled to Wasm still overwrites neighbouring data and can
+  redirect `call_indirect` to any function of the same type (Lehmann, Kinder
+  and Pradel, USENIX Security 2020). A guest that processes attacker input
+  can therefore be made to return forged results while every limit holds
+  (`tests/guest_integrity.rs` shows one). Validate guest output on the host
+  as you would any untrusted input. `infer` notes when a module keeps a stack
+  in linear memory, makes indirect calls or exports its memory.
+- **Timing side channels.** Not prevented, made hard: the WASI clocks step
+  every `clock_resolution_ns` (100 µs by default) at secretly jittered
+  moments, there are no threads to build a counting timer, and Cranelift's
+  Spectre mitigations for heap and table accesses stay on. A guest can still
+  use coarse time over many repetitions, and host functions you add can leak
+  timing (a host function that answers faster for some inputs is a timer).
+  `hostile::timer_resolution` measures the clock a guest sees.
 - **Determinism.** Off by default: clocks and randomness come from the host.
   With `deterministic_seed` they are virtual and seeded. Random bytes are then
   predictable, so do not use it for guests that need secrets.

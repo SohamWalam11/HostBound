@@ -56,6 +56,19 @@ This writes `<id>.wasm` for every guest and a `manifest.json` describing each on
 Run each guest's `entry` export with empty stdin, and compare your embedder's outcome with
 `contained`.
 
+## Differential guests
+
+```text
+wasm-hostile generate ./diff --seed 0 --count 300
+```
+
+writes random guests (`diff-<seed>.wasm` and a `manifest.json`) for differential testing of
+runtimes. Each one mixes memory and table growth, loads, stores and bulk operations at the edge of
+memory, indirect calls and WASI calls, and prints a hash of every result. A guest is fully
+determined by its seed and stays inside any runtime's default limits, so correct runtimes agree on
+whether it exits 0 or traps, and on its stdout. Run `_start` with an empty directory preopened as
+fd 3. In Rust: `wasm_hostile::differential_guest(seed)` returns the WAT.
+
 ## Results so far
 
 Measured with [hostbound]'s comparison harness (Wasmtime 51, Windows 11):

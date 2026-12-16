@@ -117,6 +117,33 @@ pub struct Capabilities {
     pub initial_memory_bytes: u64,
     /// Size of the module in bytes.
     pub module_bytes: usize,
+    /// Features of a core module that let memory bugs *inside* the guest
+    /// change what it does. The sandbox still holds; the guest's results do
+    /// not.
+    pub integrity: Integrity,
+}
+
+/// What lets a memory bug inside a guest change its behaviour or its output.
+///
+/// WebAssembly keeps a guest from reaching the host, not from corrupting
+/// itself: linear memory has no guard pages between objects, no stack
+/// canaries and no ASLR, so a C or C++ buffer overflow compiled to Wasm still
+/// works inside the module (Lehmann, Kinder and Pradel, *Everything Old is
+/// New Again: Binary Security of WebAssembly*, USENIX Security 2020).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Integrity {
+    /// The code makes indirect calls (`call_indirect`, `call_ref`). Wasm checks
+    /// only the function type, so a corrupted index can call any function of
+    /// that type.
+    pub indirect_calls: bool,
+    /// The module exports a memory: the host reads results from memory the
+    /// guest's own bugs can overwrite.
+    pub exports_memory: bool,
+    /// The module names a `__stack_pointer` global: compilers such as LLVM keep
+    /// part of the call stack (arrays, address-taken locals) in linear memory,
+    /// where an overflow reaches neighbouring locals.
+    pub linear_memory_stack: bool,
 }
 
 /// Reads the imports of a core module or component.
@@ -133,6 +160,7 @@ pub fn capabilities(bytes: &[u8]) -> Result<Capabilities, Error> {
         host_imports: BTreeSet::new(),
         initial_memory_bytes: 0,
         module_bytes: bytes.len(),
+        integrity: Integrity::default(),
     };
     // Nested modules and components (a component's own core modules) are
     // implementation details: only the outermost imports reach the host.
@@ -156,6 +184,41 @@ pub fn capabilities(bytes: &[u8]) -> Result<Capabilities, Error> {
                     caps.initial_memory_bytes = caps
                         .initial_memory_bytes
                         .saturating_add(pages.saturating_mul(WASM_PAGE));
+                }
+            }
+            Payload::ExportSection(s) if depth == 0 => {
+                for e in s {
+                    if e.map_err(bad)?.kind == wasmparser::ExternalKind::Memory {
+                        caps.integrity.exports_memory = true;
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) if depth == 0 && !caps.integrity.indirect_calls => {
+                let mut ops = body.get_operators_reader().map_err(bad)?;
+                while !ops.eof() {
+                    use wasmparser::Operator as Op;
+                    if matches!(
+                        ops.read().map_err(bad)?,
+                        Op::CallIndirect { .. }
+                            | Op::ReturnCallIndirect { .. }
+                            | Op::CallRef { .. }
+                            | Op::ReturnCallRef { .. }
+                    ) {
+                        caps.integrity.indirect_calls = true;
+                        break;
+                    }
+                }
+            }
+            Payload::CustomSection(c) if depth == 0 => {
+                if let wasmparser::KnownCustom::Name(names) = c.as_known() {
+                    for n in names {
+                        if let Ok(wasmparser::Name::Global(map)) = n {
+                            caps.integrity.linear_memory_stack |= map
+                                .into_iter()
+                                .flatten()
+                                .any(|naming| naming.name == "__stack_pointer");
+                        }
+                    }
                 }
             }
             Payload::ComponentImportSection(s) if depth == 0 => {
@@ -268,6 +331,25 @@ impl Capabilities {
             if r.capability == Capability::Unsupported {
                 notes.push(format!("{}: never granted, the guest cannot run", r.import));
             }
+        }
+        let i = &self.integrity;
+        if i.linear_memory_stack {
+            notes.push(
+                "keeps a call stack in linear memory (__stack_pointer): a buffer overflow in the guest can overwrite its locals, with no canaries or ASLR to stop it; treat its output as untrusted"
+                    .to_owned(),
+            );
+        }
+        if i.indirect_calls {
+            notes.push(
+                "makes indirect calls: memory corruption inside the guest can redirect them to any function of the same type"
+                    .to_owned(),
+            );
+        }
+        if i.exports_memory && !i.linear_memory_stack {
+            notes.push(
+                "exports its memory: results read from it are only as trustworthy as the guest's own memory safety"
+                    .to_owned(),
+            );
         }
         notes
     }
@@ -442,6 +524,33 @@ mod tests {
             Capability::Stdio
         );
         assert_eq!(classify_interface("wasi:io/poll@0.2.0"), Capability::Poll);
+    }
+
+    #[test]
+    fn reports_what_lets_memory_bugs_change_the_guest() {
+        let plain =
+            capabilities(&wat::parse_str("(module (func (export \"_start\")))").unwrap()).unwrap();
+        assert_eq!(plain.integrity, Integrity::default());
+        let c_like = wat::parse_str(
+            r#"(module
+                 (type $t (func))
+                 (table 1 funcref)
+                 (memory (export "memory") 1)
+                 (global $__stack_pointer (mut i32) (i32.const 65536))
+                 (func (export "_start") (call_indirect (type $t) (i32.const 0))))"#,
+        )
+        .unwrap();
+        let caps = capabilities(&c_like).unwrap();
+        assert!(caps.integrity.indirect_calls && caps.integrity.exports_memory);
+        assert!(caps.integrity.linear_memory_stack, "{:?}", caps.integrity);
+        let notes = caps.notes().join(
+            "
+",
+        );
+        assert!(
+            notes.contains("__stack_pointer") && notes.contains("indirect calls"),
+            "{notes}"
+        );
     }
 
     #[test]

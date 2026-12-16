@@ -8,7 +8,7 @@
 //! hostbound audit
 //! hostbound infer plugin.wasm > policy.toml
 //! hostbound diff plugin-1.0.wasm plugin-1.1.wasm
-//! hostbound mcp
+//! hostbound mcp --key mcp.key
 //! ```
 //!
 //! Exit codes for `run`: the guest's own exit code when it exits; 125 when a
@@ -59,6 +59,19 @@ enum Command {
         /// and one writable preopened directory.
         #[arg(long)]
         policy: Option<PathBuf>,
+        /// Also run the regression guests for published Wasmtime
+        /// vulnerabilities (CVE-2023-26489, CVE-2024-51745, CVE-2025-53901).
+        #[arg(long)]
+        cves: bool,
+        /// Also run the host resource-isolation attacks of Yu et al.
+        /// (USENIX Security 2025): sync and file floods, inode and disk
+        /// exhaustion, thread spawning.
+        #[arg(long)]
+        resource: bool,
+        /// Also run every `assert_exhaustion` case of the WebAssembly spec
+        /// test suite (runaway recursion, stack guard pages).
+        #[arg(long)]
+        spec: bool,
     },
     /// Print the default policy as TOML, as a starting point for `--policy`.
     Policy,
@@ -114,6 +127,10 @@ enum Command {
         /// Deadline for compiling one module, in milliseconds.
         #[arg(long, default_value_t = 30_000)]
         compile_timeout_ms: u64,
+        /// Secret key file from `hostbound keygen`: every `run_wasm` result
+        /// then carries a signed receipt.
+        #[arg(long, value_name = "FILE")]
+        key: Option<PathBuf>,
     },
 }
 
@@ -150,8 +167,13 @@ struct RunArgs {
     entry: String,
     /// Compile core modules in this process instead of a worker process
     /// that is killed at the compile deadline.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "isolate")]
     no_isolate: bool,
+    /// Compile *and run* a core module in a worker process confined by the
+    /// OS (seccomp and Landlock on Linux, a Job Object on Windows), so a
+    /// Wasmtime bug reaches that process, not this one.
+    #[arg(long, conflicts_with_all = ["record", "receipt", "net_max_uses", "net_per_second", "net_log"])]
+    isolate: bool,
     /// Deadline for compiling, in milliseconds.
     #[arg(long, default_value_t = 30_000)]
     compile_timeout_ms: u64,
@@ -188,7 +210,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Run(args) => run(*args),
-        Command::Audit { policy } => audit(policy.as_deref()),
+        Command::Audit {
+            policy,
+            cves,
+            resource,
+            spec,
+        } => audit(policy.as_deref(), cves, resource, spec),
         Command::Policy => print_policy(),
         Command::Infer { module } => infer_policy(&module),
         Command::Diff { old, new, strict } => diff(&old, &new, strict),
@@ -206,7 +233,8 @@ fn main() -> ExitCode {
         Command::Mcp {
             policy,
             compile_timeout_ms,
-        } => serve_mcp(policy.as_deref(), compile_timeout_ms),
+            key,
+        } => serve_mcp(policy.as_deref(), compile_timeout_ms, key.as_deref()),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -274,10 +302,14 @@ fn run(a: RunArgs) -> Result<u8, String> {
             .file_name()
             .map_or_else(|| "module".into(), |n| n.to_string_lossy().into_owned());
         let wasi = policy.enable_wasi();
+        // argv[0] is the program's name, as in Wasmtime and POSIX: programs
+        // that check their argument count expect it.
         if !a.args.is_empty() {
             wasi.args = std::iter::once(name)
                 .chain(a.args.iter().cloned())
                 .collect();
+        } else if wasi.args.is_empty() {
+            wasi.args = vec![name];
         }
         for e in &a.envs {
             let (k, v) = e
@@ -305,6 +337,23 @@ fn run(a: RunArgs) -> Result<u8, String> {
         v
     };
 
+    if a.isolate {
+        if is_component(&bytes) {
+            return Err("--isolate runs core modules only".into());
+        }
+        let sandbox: Sandbox = Sandbox::new(policy).map_err(|e| e.to_string())?;
+        let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+        let r = sandbox
+            .run_isolated(
+                &bytes,
+                &a.entry,
+                &stdin,
+                &exe,
+                Duration::from_millis(a.compile_timeout_ms),
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(finish_isolated(&r));
+    }
     let guard = (a.net_log || a.net_max_uses.is_some() || a.net_per_second.is_some()).then(|| {
         let mut g = hostbound::NetworkGuard::new();
         if let Some(n) = a.net_max_uses {
@@ -526,7 +575,34 @@ fn finish(r: &RunReport<()>) -> u8 {
     code
 }
 
-fn audit(policy: Option<&Path>) -> Result<u8, String> {
+fn finish_isolated(r: &hostbound::IsolatedReport) -> u8 {
+    use hostbound::IsolatedOutcome as O;
+    let _ = std::io::stdout().write_all(&r.stdout);
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().write_all(&r.stderr);
+    let (what, code) = match &r.outcome {
+        O::Exited(c) => (format!("exited {c}"), u8::try_from(*c).unwrap_or(1)),
+        O::Violation { message, .. } => (format!("stopped: {message}"), EXIT_VIOLATION),
+        O::Trap(t) => (format!("trapped: {t}"), EXIT_TRAP),
+        O::Rejected(m) => (format!("module rejected: {m}"), EXIT_USAGE),
+        O::WorkerDied(m) => (format!("worker died: {m}"), EXIT_TRAP),
+        _ => ("unknown outcome".to_owned(), EXIT_TRAP),
+    };
+    let confined = if r.confinement.is_empty() {
+        "process only".to_owned()
+    } else {
+        r.confinement.join(", ")
+    };
+    eprintln!(
+        "hostbound: {what} · fuel {} · peak memory {} KiB · {:.1} ms · isolated ({confined})",
+        r.fuel_consumed,
+        r.peak_budget_bytes.div_ceil(1024),
+        r.elapsed.as_secs_f64() * 1000.0,
+    );
+    code
+}
+
+fn audit(policy: Option<&Path>, cves: bool, resource: bool, spec: bool) -> Result<u8, String> {
     let dir = std::env::temp_dir().join(format!("hostbound-audit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let policy = match policy {
@@ -543,9 +619,29 @@ fn audit(policy: Option<&Path>) -> Result<u8, String> {
     };
     let sandbox: Sandbox = Sandbox::new(policy).map_err(|e| e.to_string())?;
     let report = hostbound::hostile::audit(&sandbox, || ());
-    let _ = std::fs::remove_dir_all(&dir);
     println!("{report}");
-    Ok(if report.passed() { 0 } else { 1 })
+    let mut passed = report.passed();
+    use hostbound::hostile::{audit_guests, cve_guests, resource_guests, spec_guests};
+    for (wanted, suite) in [
+        (cves, cve_guests()),
+        (resource, resource_guests()),
+        (spec, spec_guests()),
+    ] {
+        if wanted {
+            let extra = audit_guests(&sandbox, suite, || ());
+            println!("{extra}");
+            passed &= extra.passed();
+        }
+    }
+    match hostbound::hostile::timer_resolution(&sandbox, ()) {
+        Ok(Some(d)) => {
+            println!("finest timer a guest can build: {d:?} (timing attacks need ~100 ns)")
+        }
+        Ok(None) => println!("finest timer a guest can build: none"),
+        Err(e) => println!("timer probe failed: {e}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(if passed { 0 } else { 1 })
 }
 
 /// Reads a `.wasm` file, or a `.wat` text file and assembles it.
@@ -611,7 +707,11 @@ fn diff(old: &Path, new: &Path, strict: bool) -> Result<u8, String> {
     })
 }
 
-fn serve_mcp(policy: Option<&Path>, compile_timeout_ms: u64) -> Result<u8, String> {
+fn serve_mcp(
+    policy: Option<&Path>,
+    compile_timeout_ms: u64,
+    key: Option<&Path>,
+) -> Result<u8, String> {
     let ceiling = match policy {
         Some(p) => load_policy(Some(p))?,
         None => {
@@ -623,7 +723,19 @@ fn serve_mcp(policy: Option<&Path>, compile_timeout_ms: u64) -> Result<u8, Strin
     // Fail at startup, not on the first call, if the policy is invalid.
     ceiling.validate().map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
-    let server = mcp::Server::new(ceiling, exe, Duration::from_millis(compile_timeout_ms));
+    let signer = key.map(read_signer).transpose()?;
+    if let Some(s) = &signer {
+        eprintln!(
+            "hostbound mcp: signing receipts with {}",
+            s.public_key_hex()
+        );
+    }
+    let server = mcp::Server::new(
+        ceiling,
+        exe,
+        Duration::from_millis(compile_timeout_ms),
+        signer,
+    );
     server.serve().map_err(|e| format!("mcp: {e}"))?;
     Ok(0)
 }

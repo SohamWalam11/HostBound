@@ -171,18 +171,31 @@ pub fn record(
     stdin: &[u8],
     report: &RunReport<()>,
 ) -> Result<(), String> {
-    let trace = Trace {
-        format: 1,
-        hostbound: env!("CARGO_PKG_VERSION").to_owned(),
-        module_sha256: sha256(module),
-        entry: entry.to_owned(),
-        policy: policy.clone(),
-        stdin_base64: base64::engine::general_purpose::STANDARD.encode(stdin),
-        preopens: preopen_digests(policy),
-        result: TraceResult::of(report),
-    };
+    let trace = Trace::of(module, policy, entry, stdin, report);
     let text = serde_json::to_string_pretty(&trace).map_err(|e| e.to_string())?;
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+impl Trace {
+    /// The trace of one run. Replayable when `policy` is deterministic.
+    pub fn of(
+        module: &[u8],
+        policy: &Policy,
+        entry: &str,
+        stdin: &[u8],
+        report: &RunReport<()>,
+    ) -> Self {
+        Trace {
+            format: 1,
+            hostbound: env!("CARGO_PKG_VERSION").to_owned(),
+            module_sha256: sha256(module),
+            entry: entry.to_owned(),
+            policy: policy.clone(),
+            stdin_base64: base64::engine::general_purpose::STANDARD.encode(stdin),
+            preopens: preopen_digests(policy),
+            result: TraceResult::of(report),
+        }
+    }
 }
 
 pub fn load(path: &Path) -> Result<(Trace, Vec<u8>), String> {
