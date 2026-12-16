@@ -1,0 +1,29 @@
+name: Audit
+
+# Checks the lockfiles that ship (the library and CLI, and the Python wheels)
+# against the RustSec advisory database. The weekly run catches advisories
+# published after the last change, such as Wasmtime's 2026-12-04 batch.
+# compare/Cargo.lock is not audited: it is a benchmark harness that never
+# ships, and it builds the other runtimes' own Wasmtime versions on purpose.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit --file Cargo.lock
+      - run: cargo audit --file python/Cargo.lock
