@@ -123,6 +123,33 @@ fn renumbering_a_file_onto_stdout_does_not_bypass_the_quota() {
     assert_eq!(std::fs::metadata(dir.path().join("f")).unwrap().len(), 0);
 }
 
+/// The quota remembers which descriptors are files. Writing to stdout first
+/// makes it remember descriptor 1 as not a file; renumbering a file onto 1
+/// must make it forget that.
+#[test]
+fn a_remembered_descriptor_is_forgotten_when_renumbered() {
+    let dir = tempfile::tempdir().unwrap();
+    let wat = r#"(module
+      (import "wasi_snapshot_preview1" "path_open"
+        (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_renumber" (func $renumber (param i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_write" (func $w (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 16) "f")
+      (func (export "_start")
+        (i32.store (i32.const 0) (i32.const 1024))
+        (i32.store (i32.const 4) (i32.const 100))
+        (if (call $w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 12)) (then unreachable))
+        (if (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 1)
+              (i32.const 1) (i64.const 66) (i64.const 0) (i32.const 0) (i32.const 8))
+          (then unreachable))
+        (if (call $renumber (i32.load (i32.const 8)) (i32.const 1)) (then unreachable))
+        (call $exit (call $w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 12)))))"#;
+    assert_eq!(exit_code(policy(dir.path(), 50, 10), wat), EDQUOT);
+    assert_eq!(std::fs::metadata(dir.path().join("f")).unwrap().len(), 0);
+}
+
 #[test]
 fn file_creation_stops_at_the_file_quota_and_reopening_is_free() {
     let dir = tempfile::tempdir().unwrap();

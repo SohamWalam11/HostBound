@@ -47,7 +47,11 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   (default 64 MiB) and `max_files_created` (default 1,000) per run. Writes and
   creates past them fail with `EDQUOT`. Before this, a guest could write 1 GiB
   to a writable preopen within the 5 s timeout. Components are not covered
-  yet.
+  yet. Whether a descriptor is a regular file is remembered until the
+  descriptor table changes, so quota'd writes cost the same as Wasmtime's:
+  asking on every write made 4 KiB writes to a file about twice as slow.
+- Benchmarks `disk_write_1mib`, `hostcalls_100k_budget` (own against shared
+  budget) and `run_empty` (in process against `run_isolated`).
 - `hostile::audit_guests` runs any guest list through a sandbox; it replaces
   `audit_cves`.
 - `Policy::clock_resolution_ns`: coarse, jittered WASI clocks against

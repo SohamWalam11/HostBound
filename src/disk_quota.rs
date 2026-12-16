@@ -21,21 +21,31 @@
 //! that rewrites one block a million times uses a million blocks of quota.
 //! Writes to stdout and stderr are capped separately and not counted here.
 //!
+//! Whether a descriptor is a regular file is asked of Wasmtime once and
+//! remembered, because asking costs a blocking-thread hop and a system call
+//! per write. Every call that can change what a descriptor number refers to
+//! (`path_open`, `fd_close`, `fd_renumber`, `sock_accept`) is wrapped too and
+//! forgets all of it first.
+//!
 //! [`WasiPolicy::max_bytes_written`]: crate::WasiPolicy::max_bytes_written
 //! [`WasiPolicy::max_files_created`]: crate::WasiPolicy::max_files_created
 
+use std::collections::BTreeMap;
 use wasmtime::{AsContextMut as _, Caller, Extern, Linker};
 use wasmtime_wasi::p1::types::{Errno, Fd, Filetype, Lookupflags};
 use wasmtime_wasi::p1::wasi_snapshot_preview1::{self as p1, WasiSnapshotPreview1 as _};
+
 use wiggle::{GuestMemory, GuestPtr};
 
 use crate::sandbox::SandboxState;
 
 /// What one run may still write.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct DiskQuota {
     bytes_left: u64,
     files_left: u64,
+    /// Descriptor number to whether it is a regular file, as last asked.
+    kinds: BTreeMap<i32, bool>,
 }
 
 impl DiskQuota {
@@ -43,6 +53,7 @@ impl DiskQuota {
         Self {
             bytes_left: max_bytes,
             files_left: max_files,
+            kinds: BTreeMap::new(),
         }
     }
 }
@@ -149,6 +160,7 @@ pub(crate) fn shadow_p1<T: Send + 'static>(
                 if creates && s.disk.files_left == 0 {
                     return Ok(EDQUOT);
                 }
+                s.disk.kinds.clear();
                 let errno = p1::path_open(
                     &mut s.wasi,
                     &mut gm,
@@ -250,6 +262,42 @@ pub(crate) fn shadow_p1<T: Send + 'static>(
         },
     )?;
 
+    // Calls that change what a descriptor number refers to: forget what is
+    // known about every descriptor, then do the call.
+    linker.func_wrap_async(
+        m,
+        "fd_close",
+        |mut c: Caller<'_, SandboxState<T>>, (fd,): (i32,)| {
+            Box::new(async move {
+                let (mem, s) = split(&mut c)?;
+                s.disk.kinds.clear();
+                p1::fd_close(&mut s.wasi, &mut GuestMemory::Unshared(mem), fd).await
+            })
+        },
+    )?;
+    linker.func_wrap_async(
+        m,
+        "fd_renumber",
+        |mut c: Caller<'_, SandboxState<T>>, (from, to): (i32, i32)| {
+            Box::new(async move {
+                let (mem, s) = split(&mut c)?;
+                s.disk.kinds.clear();
+                p1::fd_renumber(&mut s.wasi, &mut GuestMemory::Unshared(mem), from, to).await
+            })
+        },
+    )?;
+    linker.func_wrap_async(
+        m,
+        "sock_accept",
+        |mut c: Caller<'_, SandboxState<T>>, (fd, flags, out): (i32, i32, i32)| {
+            Box::new(async move {
+                let (mem, s) = split(&mut c)?;
+                s.disk.kinds.clear();
+                p1::sock_accept(&mut s.wasi, &mut GuestMemory::Unshared(mem), fd, flags, out)
+            })
+        },
+    )?;
+
     linker.allow_shadowing(false);
     Ok(())
 }
@@ -293,10 +341,15 @@ fn written(gm: &GuestMemory<'_>, out: i32) -> u64 {
 }
 
 async fn is_file<T>(s: &mut SandboxState<T>, gm: &mut GuestMemory<'_>, fd: i32) -> bool {
-    matches!(
+    if let Some(&known) = s.disk.kinds.get(&fd) {
+        return known;
+    }
+    let file = matches!(
         s.wasi.fd_filestat_get(gm, Fd::from(fd as u32)).await,
         Ok(st) if st.filetype == Filetype::RegularFile
-    )
+    );
+    s.disk.kinds.insert(fd, file);
+    file
 }
 
 async fn exists<T>(
