@@ -109,5 +109,32 @@ fn main() {
             .is_err()
     );
     println!("ok: reusable worker");
-    println!("isolated: 6 passed");
+
+    // 7. The worker builds the same engine as a sandbox with a pool and epoch
+    // interruption, so its artifacts load and run there with the same limits.
+    let p = Policy {
+        instance_pool: 2,
+        cpu_limit: hostbound::CpuLimit::Epoch,
+        timeout_ms: 300,
+        ..Policy::default()
+    };
+    let fast: Sandbox = Sandbox::new(p).expect("pooled epoch sandbox");
+    let m = fast
+        .compile_isolated(&wasm, &exe, Duration::from_secs(30))
+        .expect("isolated compile for an epoch engine");
+    let r = fast.run(&m, "_start", b"", ()).expect("run");
+    assert!(
+        matches!(&r.outcome, Outcome::Violation(v) if v.kind() == ViolationKind::Timeout),
+        "{:?}",
+        r.outcome
+    );
+    let m = fast
+        .compile_isolated_with(&wasm, &pool, Duration::from_secs(30))
+        .expect("reused worker restarts for the new engine settings");
+    assert!(matches!(
+        fast.run(&m, "_start", b"", ()).expect("run").outcome,
+        Outcome::Violation(_)
+    ));
+    println!("ok: pooled epoch engine");
+    println!("isolated: 7 passed");
 }

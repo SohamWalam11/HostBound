@@ -104,8 +104,25 @@ instantiation. Checking earlier gives:
 - a guarantee that no guest code (start functions included) runs for a
   rejected module
 
+**Optional speed modes keep the default's outcomes.** `instance_pool` adds a
+second engine with Wasmtime's pooling allocator; the per-run engine stays.
+A slot is sized from the policy (memory = byte budget rounded up to a page,
+table and per-module counts from the policy), so the limiter always refuses
+first and reports the same violation. A module whose declared memories or
+tables a slot cannot hold is compiled on the per-run engine, where the
+limiter reports it at run time as before. Pool slots are a semaphore: a run
+waits for a slot before its timeout starts instead of failing. The pool's
+linker has no custom host functions, so a sandbox that registers one
+compiles on the per-run engine from then on. `CpuLimit::Epoch` swaps fuel
+for epoch interruption, ticked every 1 ms by one thread per sandbox; guest
+code yields at each tick so the same Tokio timeout stops it. Compile workers
+receive the stack limit, CPU limit and compiler (`CodeSpec`), the settings
+that change compiled code.
+
 **`GuestModule` newtype.** It is the only compile-time guarantee the crate
-makes: modules reach `run` only through `compile`.
+makes: modules reach `run` only through `compile`. It also carries the
+module's `InstancePre`, linked once against the compiling sandbox, so runs
+skip resolving imports. A module run by another sandbox is linked per run.
 
 **No Wasm threads.** Wasmtime's `threads` feature is not enabled, so shared
 memories cannot be created. Shared memories outlive a store, so a per-store

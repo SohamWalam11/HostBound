@@ -6,6 +6,31 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
+Faster runs and compiles, with every default limit and outcome unchanged.
+
+### Changed
+
+- Core modules are linked once at compile time (`InstancePre`), so each
+  run skips resolving imports. Components already worked this way.
+
+### Added
+
+- `Policy::instance_pool`: keep async stacks and instance slots for that
+  many concurrent runs in a Wasmtime pooling allocator. Off by default
+  (`0`). Slots are sized from the policy, so the policy's limits still bind
+  first. A module whose declared memories or tables a slot cannot hold, a
+  sandbox with custom host functions and components use per-run allocation
+  as before. A run started while every slot is busy waits for one, before
+  its timeout starts.
+- `Policy::cpu_limit = CpuLimit::Epoch`: bound guest code by the timeout
+  alone, through epoch interruption, instead of fuel. Cheaper on tight
+  loops. Fuel is not counted (`fuel_consumed` is `0`), so it cannot be
+  combined with `deterministic_seed`. `CpuLimit::Fuel` stays the default.
+- `Policy::compiler = Compiler::Winch` (cargo feature `winch`): Wasmtime's
+  baseline compiler, which compiles faster and runs slower.
+- Compile workers build the same engine as the sandbox (stack limit, CPU
+  limit and compiler), so `compile_isolated` works with every mode.
+
 ## [0.1.5]
 
 Operating untrusted code at scale: a GitHub Action, record and replay,

@@ -25,8 +25,8 @@ ed25519-dalek = { version = "3", optional = true }
 serde_json = { version = "1", optional = true }
 getrandom = { version = "0.4", optional = true }
 wasmparser = { version = "0.263", default-features = false, features = ["std", "component-model"] }
-tokio = { version = "1.51", default-features = false, features = ["rt", "time", "net"] }
-wasmtime = { version = "51", default-features = false, features = ["async", "cranelift", "runtime", "std", "wat", "parallel-compilation"] }
+tokio = { version = "1.51", default-features = false, features = ["rt", "time", "net", "sync"] }
+wasmtime = { version = "51", default-features = false, features = ["async", "cranelift", "runtime", "std", "wat", "parallel-compilation", "pooling-allocator"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p1", "p2"] }
 
 [features]
@@ -35,6 +35,9 @@ default = []
 serde = ["dep:serde"]
 ## Wasmtime's on-disk compilation cache (`Policy::compile_cache`).
 cache = ["wasmtime/cache"]
+## Winch, Wasmtime's baseline compiler (`Policy::compiler = Compiler::Winch`):
+## compiles faster, runs slower. x86-64 and AArch64 only.
+winch = ["wasmtime/winch"]
 ## Signed run receipts (`hostbound::receipt`): Ed25519 over SHA-256 digests.
 receipts = ["serde", "dep:sha2", "dep:ed25519-dalek", "dep:serde_json", "dep:getrandom"]
 

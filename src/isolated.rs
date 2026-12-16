@@ -21,8 +21,10 @@ use std::time::{Duration, Instant};
 use wasmtime::{Engine, Module};
 
 use crate::error::{Error, Violation};
+use crate::sandbox::CodeSpec;
 
-/// Set in the worker's environment to the guest's stack limit in bytes; with
+/// Set in the worker's environment to the engine settings that change compiled
+/// code ([`CodeSpec::to_env`]: the guest's stack limit, then options); with
 /// a `serve:` prefix, the worker compiles a stream of modules (see
 /// [`CompileWorker`]).
 const WORKER_ENV: &str = "HOSTBOUND_COMPILE_WORKER";
@@ -41,17 +43,17 @@ pub fn compile_worker() {
     let Ok(value) = std::env::var(WORKER_ENV) else {
         return;
     };
-    let (serve, stack) = match value.strip_prefix(SERVE) {
+    let (serve, spec) = match value.strip_prefix(SERVE) {
         Some(rest) => (true, rest),
         None => (false, value.as_str()),
     };
-    let Ok(stack) = stack.parse::<usize>() else {
+    let Some(spec) = CodeSpec::parse(spec) else {
         return;
     };
     let result = if serve {
-        serve_worker(stack)
+        serve_worker(spec)
     } else {
-        worker(stack)
+        worker(spec)
     };
     let code = match result {
         Ok(()) => 0,
@@ -63,12 +65,12 @@ pub fn compile_worker() {
     std::process::exit(code);
 }
 
-fn worker(stack: usize) -> Result<(), String> {
+fn worker(spec: CodeSpec) -> Result<(), String> {
     let mut bytes = Vec::new();
     std::io::stdin()
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let engine = crate::sandbox::engine_for(stack, false).map_err(|e| e.to_string())?;
+    let engine = crate::sandbox::engine_for(spec, false).map_err(|e| e.to_string())?;
     let artifact = engine
         .precompile_module(&bytes)
         .map_err(|e| format!("{e:#}"))?;
@@ -82,8 +84,8 @@ fn worker(stack: usize) -> Result<(), String> {
 /// Worker side of [`CompileWorker`]: writes MAGIC, then answers each request
 /// (`u64` LE length + module bytes) with a status byte (0 = artifact,
 /// 1 = error message), a `u64` LE length and the payload. Exits at EOF.
-fn serve_worker(stack: usize) -> Result<(), String> {
-    let engine = crate::sandbox::engine_for(stack, false).map_err(|e| e.to_string())?;
+fn serve_worker(spec: CodeSpec) -> Result<(), String> {
+    let engine = crate::sandbox::engine_for(spec, false).map_err(|e| e.to_string())?;
     let mut input = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
     out.write_all(MAGIC)
@@ -138,7 +140,7 @@ struct Running {
     child: Child,
     stdin: ChildStdin,
     replies: Receiver<Reply>,
-    stack: usize,
+    spec: CodeSpec,
     compiles: u32,
 }
 
@@ -164,7 +166,7 @@ impl CompileWorker {
     pub(crate) fn compile(
         &self,
         bytes: &[u8],
-        stack: usize,
+        spec: CodeSpec,
         timeout: Duration,
     ) -> Result<Vec<u8>, Error> {
         let deadline = Instant::now() + timeout;
@@ -174,10 +176,10 @@ impl CompileWorker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let reuse = slot
             .as_ref()
-            .is_some_and(|r| r.stack == stack && r.compiles < self.max_compiles);
+            .is_some_and(|r| r.spec == spec && r.compiles < self.max_compiles);
         if !reuse {
             *slot = None; // Drop kills the old worker.
-            *slot = Some(Running::start(&self.program, stack)?);
+            *slot = Some(Running::start(&self.program, spec)?);
         }
         let Some(running) = slot.as_mut() else {
             return Err(Error::Setup("compile worker not started".into()));
@@ -225,9 +227,9 @@ impl CompileWorker {
 }
 
 impl Running {
-    fn start(program: &Path, stack: usize) -> Result<Self, Error> {
+    fn start(program: &Path, spec: CodeSpec) -> Result<Self, Error> {
         let mut child = Command::new(program)
-            .env(WORKER_ENV, format!("{SERVE}{stack}"))
+            .env(WORKER_ENV, format!("{SERVE}{}", spec.to_env()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -281,7 +283,7 @@ impl Running {
             child,
             stdin,
             replies,
-            stack,
+            spec,
             compiles: 0,
         })
     }
@@ -306,12 +308,12 @@ impl Drop for CompileWorker {
 pub(crate) fn compile(
     worker: &Path,
     bytes: &[u8],
-    stack: usize,
+    spec: CodeSpec,
     timeout: Duration,
 ) -> Result<Vec<u8>, Error> {
     let setup = |what: &str, e: std::io::Error| Error::Setup(format!("compile worker {what}: {e}"));
     let mut child = Command::new(worker)
-        .env(WORKER_ENV, stack.to_string())
+        .env(WORKER_ENV, spec.to_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

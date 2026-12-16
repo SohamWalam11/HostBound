@@ -58,7 +58,7 @@ pub use component::{ComponentState, GuestComponent};
 pub use error::{DeniedImport, Error, PolicyError, Violation, ViolationKind};
 pub use isolated::{CompileWorker, compile_worker};
 pub use network::{NetworkEvent, NetworkGuard, NetworkUse};
-pub use policy::{MIN_WASI_RESOURCES, Policy, Preopen, WASM_PAGE, WasiPolicy};
+pub use policy::{Compiler, CpuLimit, MIN_WASI_RESOURCES, Policy, Preopen, WASM_PAGE, WasiPolicy};
 pub use sandbox::{GuestModule, Outcome, RunReport, Sandbox, SandboxState, read_guest_bytes};
 
 /// Re-exported so host functions can name `Caller` and friends without a

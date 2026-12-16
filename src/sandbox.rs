@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use wasmtime::component::ResourceTableError;
 use wasmtime::{
-    AsContextMut, Caller, Config, Engine, ExternType, IntoFunc, Linker, Module, Store, Trap,
+    AsContextMut, Caller, Config, Engine, ExternType, InstanceAllocationStrategy, InstancePre,
+    IntoFunc, Linker, Module, PoolingAllocationConfig, Store, Trap,
 };
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
@@ -15,7 +16,7 @@ use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder, WasiView};
 
 use crate::budget::{HostBudget, Limiter};
 use crate::error::{DeniedImport, Error, Violation};
-use crate::policy::{Policy, is_wasi_module};
+use crate::policy::{Compiler, CpuLimit, Policy, WASM_PAGE, is_wasi_module};
 
 /// Fuel a guest burns between yields to the Tokio runtime. Each yield lets
 /// `tokio::time::timeout` check the wall-clock deadline, so this bounds how
@@ -23,6 +24,11 @@ use crate::policy::{Policy, is_wasi_module};
 /// Yielding reuses the fuel check compiled into the guest, so unlike epoch
 /// interruption it adds no code to loops.
 const YIELD_FUEL: u64 = 100_000;
+
+/// How often the epoch advances under [`CpuLimit::Epoch`]. Guest code yields
+/// to the Tokio timeout at each tick, so this bounds how far a guest runs past
+/// its deadline.
+const EPOCH_TICK: Duration = Duration::from_millis(1);
 
 /// Stack left for host code (WASI, Wasmtime libcalls) on top of the guest's
 /// own stack limit. Matches Wasmtime's default gap (2 MiB - 512 KiB).
@@ -51,6 +57,25 @@ pub struct Sandbox<T: Send + 'static = ()> {
     /// Called for every socket address a component uses (see
     /// [`Sandbox::on_network`]).
     network_hook: Option<crate::network::Hook>,
+    /// Pooling-allocator engine for core modules ([`Policy::instance_pool`]).
+    pool: Option<Pool<T>>,
+    /// Set by [`Sandbox::host_fn`]: the pool's linker has no custom host
+    /// functions, so later compiles use the per-run engine.
+    has_host_fns: bool,
+}
+
+/// A second engine, identical to the sandbox's except that it allocates
+/// instances, memories, tables and async stacks from a pool.
+struct Pool<T: 'static> {
+    engine: Engine,
+    linker: Linker<SandboxState<T>>,
+    /// One permit per pool slot, so a run waits for a slot instead of failing.
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Largest linear memory a slot holds, in bytes.
+    max_memory: u64,
+    max_tables: u32,
+    max_memories: u32,
+    max_table_elements: u64,
 }
 
 /// A module that passed size, validity and import checks for one sandbox.
@@ -60,6 +85,9 @@ pub struct Sandbox<T: Send + 'static = ()> {
 #[derive(Clone)]
 pub struct GuestModule {
     module: Module,
+    /// The module linked once against the compiling sandbox's linker
+    /// (`InstancePre<SandboxState<T>>`), so runs skip resolving imports.
+    pre: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl GuestModule {
@@ -199,19 +227,28 @@ impl<T: Send + 'static> Sandbox<T> {
     pub fn new(policy: Policy) -> Result<Self, Error> {
         policy.validate()?;
 
-        let engine = engine_for(policy.max_wasm_stack_bytes, policy.compile_cache)?;
+        let spec = CodeSpec::of(&policy);
+        let engine = engine_for(spec, policy.compile_cache)?;
 
-        let mut linker = Linker::new(&engine);
+        let linker = core_linker(&engine, policy.wasi.is_some())?;
         let mut provided = BTreeSet::new();
         if policy.wasi.is_some() {
-            p1::add_to_linker_async(&mut linker, |s: &mut SandboxState<T>| &mut s.wasi)
-                .map_err(setup)?;
             provided.extend(wasi_p1_functions(&engine)?);
         }
         let component_linker = match policy.wasi {
             Some(_) => Some(crate::component::linker(&engine)?),
             None => None,
         };
+        let pool = match policy.instance_pool {
+            0 => None,
+            n => Some(Pool::new(&policy, spec, n)?),
+        };
+        if spec.epoch {
+            let engines: Vec<_> = std::iter::once(engine.weak())
+                .chain(pool.as_ref().map(|p| p.engine.weak()))
+                .collect();
+            start_epoch_ticker(engines)?;
+        }
 
         Ok(Self {
             engine,
@@ -220,6 +257,8 @@ impl<T: Send + 'static> Sandbox<T> {
             policy,
             provided,
             network_hook: None,
+            pool,
+            has_host_fns: false,
         })
     }
 
@@ -326,6 +365,7 @@ impl<T: Send + 'static> Sandbox<T> {
         }
         self.linker.func_wrap(module, name, func).map_err(setup)?;
         self.provided.insert((module.to_owned(), name.to_owned()));
+        self.has_host_fns = true;
         Ok(self)
     }
 
@@ -339,10 +379,46 @@ impl<T: Send + 'static> Sandbox<T> {
             }
             .into());
         }
-        let module =
-            Module::new(&self.engine, bytes).map_err(|e| Error::InvalidModule(format!("{e:#}")))?;
+        let module = match self.pool_for(bytes).map(|p| Module::new(&p.engine, bytes)) {
+            Some(Ok(m)) => m,
+            // Not admitted by the pool (or no pool): compile as always.
+            _ => Module::new(&self.engine, bytes)
+                .map_err(|e| Error::InvalidModule(format!("{e:#}")))?,
+        };
         self.check_imports(&module)?;
-        Ok(GuestModule { module })
+        Ok(self.guest(module))
+    }
+
+    /// The pool to compile `bytes` with, if any. A module whose declared
+    /// memories or tables a slot cannot hold goes to the per-run engine
+    /// directly, where the limiter reports it at run time as it always has.
+    fn pool_for(&self, bytes: &[u8]) -> Option<&Pool<T>> {
+        let pool = self.pool.as_ref().filter(|_| !self.has_host_fns)?;
+        pool.admits(bytes).then_some(pool)
+    }
+
+    /// Loads a worker's artifact into the pool's engine when the pool admits
+    /// the module, otherwise into the per-run engine.
+    fn load_artifact(&self, bytes: &[u8], artifact: &[u8]) -> Result<Module, Error> {
+        if let Some(pool) = self.pool_for(bytes)
+            && let Ok(m) = crate::isolated::load(&pool.engine, artifact)
+        {
+            return Ok(m);
+        }
+        crate::isolated::load(&self.engine, artifact)
+    }
+
+    /// Wraps a checked module, linking it once so runs skip import resolution.
+    fn guest(&self, module: Module) -> GuestModule {
+        let linker = match &self.pool {
+            Some(p) if Engine::same(module.engine(), &p.engine) => &p.linker,
+            _ => &self.linker,
+        };
+        let pre = linker
+            .instantiate_pre(&module)
+            .ok()
+            .map(|pre| std::sync::Arc::new(pre) as std::sync::Arc<dyn std::any::Any + Send + Sync>);
+        GuestModule { module, pre }
     }
 
     /// Like [`Sandbox::compile`], but Cranelift runs in a separate worker
@@ -367,10 +443,10 @@ impl<T: Send + 'static> Sandbox<T> {
             .into());
         }
         let artifact =
-            crate::isolated::compile(worker, bytes, self.policy.max_wasm_stack_bytes, timeout)?;
-        let module = crate::isolated::load(&self.engine, &artifact)?;
+            crate::isolated::compile(worker, bytes, CodeSpec::of(&self.policy), timeout)?;
+        let module = self.load_artifact(bytes, &artifact)?;
         self.check_imports(&module)?;
-        Ok(GuestModule { module })
+        Ok(self.guest(module))
     }
 
     /// Like [`Sandbox::compile_isolated`], but compiles in `worker`, a worker
@@ -390,10 +466,10 @@ impl<T: Send + 'static> Sandbox<T> {
             }
             .into());
         }
-        let artifact = worker.compile(bytes, self.policy.max_wasm_stack_bytes, timeout)?;
-        let module = crate::isolated::load(&self.engine, &artifact)?;
+        let artifact = worker.compile(bytes, CodeSpec::of(&self.policy), timeout)?;
+        let module = self.load_artifact(bytes, &artifact)?;
         self.check_imports(&module)?;
-        Ok(GuestModule { module })
+        Ok(self.guest(module))
     }
 
     fn check_imports(&self, module: &Module) -> Result<(), Violation> {
@@ -477,6 +553,26 @@ impl<T: Send + 'static> Sandbox<T> {
         data: T,
     ) -> Result<RunReport<T>, Error> {
         let policy = &self.policy;
+        // A module compiled into the pool runs in a pool slot; wait for one
+        // before the clock starts, so waiting never counts against the guest.
+        let pooled = self
+            .pool
+            .as_ref()
+            .filter(|p| Engine::same(module.module.engine(), &p.engine));
+        let _slot = match pooled {
+            Some(p) => Some(
+                p.slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| Error::Setup(format!("instance pool: {e}")))?,
+            ),
+            None => None,
+        };
+        let (engine, linker) = match pooled {
+            Some(p) => (&p.engine, &p.linker),
+            None => (&self.engine, &self.linker),
+        };
         let stdout = MemoryOutputPipe::new(policy.stdout_limit_bytes);
         let stderr = MemoryOutputPipe::new(policy.stderr_limit_bytes);
         let wasi = self.wasi_ctx(stdin, &stdout, &stderr)?;
@@ -494,13 +590,19 @@ impl<T: Send + 'static> Sandbox<T> {
             host_violation: None,
             data,
         };
-        let mut store = Store::new(&self.engine, state);
+        let mut store = Store::new(engine, state);
         store.limiter(|s| &mut s.limiter);
         let (timeout, start) = arm_store(&mut store, policy)?;
 
-        // Guest code yields every YIELD_FUEL units, so the Tokio timeout
-        // stops it as well as WASI host calls that are waiting (sleeps, polls).
-        let run = execute(&self.linker, &mut store, &module.module, entry);
+        // Guest code yields every YIELD_FUEL units (or every epoch tick), so
+        // the Tokio timeout stops it as well as WASI host calls that are
+        // waiting (sleeps, polls).
+        let pre = module
+            .pre
+            .as_ref()
+            .and_then(|p| p.downcast_ref::<InstancePre<SandboxState<T>>>())
+            .filter(|p| Engine::same(p.module().engine(), engine));
+        let run = execute(linker, pre, &mut store, &module.module, entry);
         let result = tokio::time::timeout(timeout, run).await;
         let elapsed = start.elapsed();
 
@@ -520,7 +622,7 @@ impl<T: Send + 'static> Sandbox<T> {
             }
         };
 
-        let fuel_left = store.get_fuel().unwrap_or(0);
+        let fuel_consumed = fuel_used(&store, policy);
         let state = store.into_data();
         let stdout = stdout.contents().to_vec();
         let stderr = stderr.contents().to_vec();
@@ -530,7 +632,7 @@ impl<T: Send + 'static> Sandbox<T> {
             stderr_truncated: stderr.len() >= policy.stderr_limit_bytes,
             stdout,
             stderr,
-            fuel_consumed: policy.fuel.saturating_sub(fuel_left),
+            fuel_consumed,
             peak_budget_bytes: state.limiter.budget.peak(),
             elapsed,
             data: state.data,
@@ -629,10 +731,20 @@ pub(crate) fn arm_store<S: 'static>(
     store: &mut Store<S>,
     policy: &Policy,
 ) -> Result<(Duration, Instant), Error> {
-    store.set_fuel(policy.fuel).map_err(setup)?;
-    store
-        .fuel_async_yield_interval(Some(YIELD_FUEL))
-        .map_err(setup)?;
+    match policy.cpu_limit {
+        CpuLimit::Fuel => {
+            store.set_fuel(policy.fuel).map_err(setup)?;
+            store
+                .fuel_async_yield_interval(Some(YIELD_FUEL))
+                .map_err(setup)?;
+        }
+        CpuLimit::Epoch => {
+            // Yield at every tick and keep going; the Tokio timeout decides
+            // when the guest stops.
+            store.set_epoch_deadline(1);
+            store.epoch_deadline_async_yield_and_update(1);
+        }
+    }
     store.set_hostcall_fuel(policy.max_hostcall_bytes);
     let timeout = Duration::from_millis(policy.timeout_ms);
     let start = Instant::now();
@@ -644,16 +756,30 @@ enum Failure {
     Wasm(wasmtime::Error),
 }
 
+/// Fuel a run used: `0` under [`CpuLimit::Epoch`], which counts none.
+pub(crate) fn fuel_used<S>(store: &Store<S>, policy: &Policy) -> u64 {
+    match policy.cpu_limit {
+        CpuLimit::Fuel => policy.fuel.saturating_sub(store.get_fuel().unwrap_or(0)),
+        CpuLimit::Epoch => 0,
+    }
+}
+
 async fn execute<T: Send + 'static>(
     linker: &Linker<SandboxState<T>>,
+    pre: Option<&InstancePre<SandboxState<T>>>,
     store: &mut Store<SandboxState<T>>,
     module: &Module,
     entry: &str,
 ) -> Result<(), Failure> {
-    let instance = linker
-        .instantiate_async(store.as_context_mut(), module)
-        .await
-        .map_err(Failure::Wasm)?;
+    let instance = match pre {
+        Some(pre) => pre.instantiate_async(store.as_context_mut()).await,
+        None => {
+            linker
+                .instantiate_async(store.as_context_mut(), module)
+                .await
+        }
+    }
+    .map_err(Failure::Wasm)?;
     let func = instance
         .get_typed_func::<(), ()>(store.as_context_mut(), entry)
         .map_err(|e| Failure::Entry(format!("`{entry}`: {e:#}")))?;
@@ -706,15 +832,80 @@ pub(crate) fn classify(
     Outcome::Trap(format!("{err:#}"))
 }
 
-/// The engine every sandbox uses. Only the stack limit varies, so a compile
-/// worker given the same limit produces artifacts this engine accepts. The
+/// The engine settings that change compiled code. A compile worker given the
+/// same spec produces artifacts the sandbox's engines accept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CodeSpec {
+    /// The guest's stack limit in bytes.
+    pub(crate) stack: usize,
+    /// Epoch interruption instead of fuel ([`CpuLimit::Epoch`]).
+    pub(crate) epoch: bool,
+    /// Winch instead of Cranelift ([`Compiler::Winch`]).
+    pub(crate) winch: bool,
+}
+
+impl CodeSpec {
+    pub(crate) fn of(policy: &Policy) -> Self {
+        Self {
+            stack: policy.max_wasm_stack_bytes,
+            epoch: policy.cpu_limit == CpuLimit::Epoch,
+            winch: policy.compiler == Compiler::Winch,
+        }
+    }
+
+    /// `<stack>[,epoch][,winch]`. A bare number is the default spec, which
+    /// is also what workers built before these options understood.
+    pub(crate) fn to_env(self) -> String {
+        let mut s = self.stack.to_string();
+        if self.epoch {
+            s.push_str(",epoch");
+        }
+        if self.winch {
+            s.push_str(",winch");
+        }
+        s
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        let mut parts = s.split(',');
+        let mut spec = Self {
+            stack: parts.next()?.parse().ok()?,
+            epoch: false,
+            winch: false,
+        };
+        for p in parts {
+            match p {
+                "epoch" => spec.epoch = true,
+                "winch" => spec.winch = true,
+                _ => return None,
+            }
+        }
+        Some(spec)
+    }
+}
+
+/// The engine every sandbox uses. Only [`CodeSpec`] varies, so a compile
+/// worker given the same spec produces artifacts this engine accepts. The
 /// on-disk cache changes where compiled code comes from, not what it is.
-pub(crate) fn engine_for(max_wasm_stack_bytes: usize, cache: bool) -> Result<Engine, Error> {
+pub(crate) fn engine_for(spec: CodeSpec, cache: bool) -> Result<Engine, Error> {
+    Engine::new(&config_for(spec, cache)?).map_err(setup)
+}
+
+fn config_for(spec: CodeSpec, cache: bool) -> Result<Config, Error> {
     let mut config = Config::new();
     config
-        .consume_fuel(true)
-        .max_wasm_stack(max_wasm_stack_bytes)
-        .async_stack_size(max_wasm_stack_bytes + HOST_STACK_HEADROOM);
+        .consume_fuel(!spec.epoch)
+        .epoch_interruption(spec.epoch)
+        .max_wasm_stack(spec.stack)
+        .async_stack_size(spec.stack + HOST_STACK_HEADROOM);
+    if spec.winch {
+        #[cfg(feature = "winch")]
+        config.strategy(wasmtime::Strategy::Winch);
+        #[cfg(not(feature = "winch"))]
+        return Err(Error::Setup(
+            "Winch needs hostbound built with the `winch` feature".into(),
+        ));
+    }
     // Wasm threads / shared memories are not compiled in: Wasmtime's
     // `threads` cargo feature is off, so such modules fail validation.
     #[cfg(feature = "cache")]
@@ -726,7 +917,120 @@ pub(crate) fn engine_for(max_wasm_stack_bytes: usize, cache: bool) -> Result<Eng
     // Without the feature, `Policy::validate` already refused `compile_cache`.
     #[cfg(not(feature = "cache"))]
     let _ = cache;
-    Engine::new(&config).map_err(setup)
+    Ok(config)
+}
+
+/// The core-module linker: WASI p1 (async) when the policy enables it.
+fn core_linker<T: Send + 'static>(
+    engine: &Engine,
+    wasi: bool,
+) -> Result<Linker<SandboxState<T>>, Error> {
+    let mut linker = Linker::new(engine);
+    if wasi {
+        p1::add_to_linker_async(&mut linker, |s: &mut SandboxState<T>| &mut s.wasi)
+            .map_err(setup)?;
+    }
+    Ok(linker)
+}
+
+impl<T: Send + 'static> Pool<T> {
+    /// A pooling engine with `slots` concurrent runs, sized from the policy so
+    /// that the policy's own limits always bind first: a slot's memory is the
+    /// byte budget rounded up to a page, and its table and per-module counts are
+    /// the policy's.
+    fn new(policy: &Policy, spec: CodeSpec, slots: u32) -> Result<Self, Error> {
+        let max_memory = policy.memory_budget_bytes.div_ceil(WASM_PAGE) * WASM_PAGE;
+        let max_memories = u32::try_from(policy.max_memories).unwrap_or(u32::MAX);
+        let max_tables = u32::try_from(policy.max_tables).unwrap_or(u32::MAX);
+        let mut cfg = PoolingAllocationConfig::new();
+        cfg.total_core_instances(slots)
+            .total_stacks(slots)
+            .total_memories(slots.saturating_mul(max_memories))
+            .total_tables(slots.saturating_mul(max_tables))
+            .max_memories_per_module(max_memories)
+            .max_tables_per_module(max_tables)
+            .max_memory_size(usize::try_from(max_memory).map_err(setup)?)
+            .table_elements(usize::try_from(policy.max_table_elements).map_err(setup)?)
+            // Keep each stack's pages mapped between runs instead of handing
+            // them back to the OS; that is where the per-run cost goes.
+            .async_stack_keep_resident(spec.stack + HOST_STACK_HEADROOM);
+        let mut config = config_for(spec, policy.compile_cache)?;
+        config.allocation_strategy(InstanceAllocationStrategy::Pooling(cfg));
+        let engine =
+            Engine::new(&config).map_err(|e| Error::Setup(format!("instance pool: {e:#}")))?;
+        let linker = core_linker(&engine, policy.wasi.is_some())?;
+        Ok(Self {
+            engine,
+            linker,
+            slots: std::sync::Arc::new(tokio::sync::Semaphore::new(slots as usize)),
+            max_memory,
+            max_tables,
+            max_memories,
+            max_table_elements: policy.max_table_elements,
+        })
+    }
+
+    /// Whether a slot can hold the memories and tables `bytes` declares.
+    /// WAT text and anything unreadable are tried in the pool as they are;
+    /// Wasmtime's own check then decides.
+    fn admits(&self, bytes: &[u8]) -> bool {
+        if !bytes.starts_with(b"\0asm") {
+            return true;
+        }
+        let (mut memories, mut tables) = (0u32, 0u32);
+        for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+            match payload {
+                Ok(wasmparser::Payload::MemorySection(r)) => {
+                    for m in r {
+                        let Ok(m) = m else { return true };
+                        memories += 1;
+                        if m.memory64
+                            || m.shared
+                            || m.initial.saturating_mul(WASM_PAGE) > self.max_memory
+                        {
+                            return false;
+                        }
+                    }
+                }
+                Ok(wasmparser::Payload::TableSection(r)) => {
+                    for t in r {
+                        let Ok(t) = t else { return true };
+                        tables += 1;
+                        if t.ty.table64 || t.ty.initial > self.max_table_elements {
+                            return false;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => return true,
+            }
+        }
+        memories <= self.max_memories && tables <= self.max_tables
+    }
+}
+
+/// Advances the epoch of every live engine in `engines` once per
+/// millisecond, so a guest under [`CpuLimit::Epoch`] yields to the Tokio
+/// timeout at least that often. The thread holds no engine alive and ends
+/// when all of them are gone.
+fn start_epoch_ticker(engines: Vec<wasmtime::EngineWeak>) -> Result<(), Error> {
+    std::thread::Builder::new()
+        .name("hostbound-epoch".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(EPOCH_TICK);
+                let mut live = false;
+                for e in engines.iter().filter_map(wasmtime::EngineWeak::upgrade) {
+                    e.increment_epoch();
+                    live = true;
+                }
+                if !live {
+                    return;
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| Error::Setup(format!("epoch thread: {e}")))
 }
 
 /// Names of every function WASI p1 provides, read from a scratch linker.
