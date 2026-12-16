@@ -67,7 +67,7 @@ pub use budget::{HostBudget, SharedBudget};
 pub use component::{ComponentState, GuestComponent};
 pub use error::{DeniedImport, Error, PolicyError, Violation, ViolationKind};
 pub use isolated::{CompileWorker, compile_worker};
-pub use isolated_run::{IsolatedOutcome, IsolatedReport};
+pub use isolated_run::{IsolatedOutcome, IsolatedReport, RunWorkers};
 pub use network::{NetworkEvent, NetworkGuard, NetworkUse};
 pub use policy::{Compiler, CpuLimit, MIN_WASI_RESOURCES, Policy, Preopen, WASM_PAGE, WasiPolicy};
 pub use sandbox::{GuestModule, Outcome, RunReport, Sandbox, SandboxState, read_guest_bytes};

@@ -8,6 +8,12 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ### Added
 
+- `RunWorkers` and `Sandbox::run_isolated_with`: run workers started ahead
+  of time, so an isolated run does not wait for a process to start. Each
+  worker still serves one run and exits; a replacement starts in the
+  background.
+- `run_isolated` waits for the worker's report pipe to close instead of
+  checking the worker every 2 ms.
 - `Tainted<T>`: guest-supplied values that must be checked (`verify`,
   `below`) or explicitly released (`into_unverified`) before use.
   `read_guest` and `read_guest_str` return guest bytes as `Tainted`;

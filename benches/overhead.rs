@@ -518,6 +518,21 @@ fn bench_containment_additions(c: &mut Criterion) {
             );
         })
     });
+    // The same with workers started ahead of time. Runs follow each other
+    // back to back, so a run finds a waiting worker only if the background
+    // refill kept up.
+    let workers = hostbound::RunWorkers::new(&exe, 8).unwrap();
+    g.bench_function("run_isolated_with", |b| {
+        b.iter(|| {
+            let r = sandbox
+                .run_isolated_with(&wasm, "_start", b"", &workers, Duration::from_secs(30))
+                .unwrap();
+            assert!(
+                matches!(r.outcome, hostbound::IsolatedOutcome::Exited(0)),
+                "{r:?}"
+            );
+        })
+    });
     g.finish();
     let _ = std::fs::remove_dir_all(&dir);
 }

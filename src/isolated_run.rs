@@ -10,8 +10,10 @@
 //! [`IsolatedOutcome::WorkerDied`] or a wrong result, not a corrupted heap.
 
 use std::io::{Read, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, ViolationKind};
@@ -71,7 +73,8 @@ pub struct IsolatedReport {
     /// Highest number of budget bytes in use.
     pub peak_budget_bytes: u64,
     /// Wall time of the whole isolated run, including starting the worker
-    /// and compiling.
+    /// (taking a waiting one with [`Sandbox::run_isolated_with`]) and
+    /// compiling.
     pub elapsed: Duration,
     /// The OS confinement that was in force, such as `"seccomp"`,
     /// `"landlock"` or `"job object"`. Empty means only the process boundary.
@@ -99,6 +102,33 @@ impl<T: Send + 'static> Sandbox<T> {
         stdin: &[u8],
         worker: &Path,
         compile_timeout: Duration,
+    ) -> Result<IsolatedReport, Error> {
+        self.run_in_worker(bytes, entry, stdin, compile_timeout, || {
+            spawn_worker(worker)
+        })
+    }
+
+    /// Like [`Sandbox::run_isolated`], but in a worker that `workers` started
+    /// ahead of time, so the run does not wait for a process to start. Each
+    /// worker still runs one guest and exits; see [`RunWorkers`].
+    pub fn run_isolated_with(
+        &self,
+        bytes: &[u8],
+        entry: &str,
+        stdin: &[u8],
+        workers: &RunWorkers,
+        compile_timeout: Duration,
+    ) -> Result<IsolatedReport, Error> {
+        self.run_in_worker(bytes, entry, stdin, compile_timeout, || workers.take())
+    }
+
+    fn run_in_worker(
+        &self,
+        bytes: &[u8],
+        entry: &str,
+        stdin: &[u8],
+        compile_timeout: Duration,
+        start_worker: impl FnOnce() -> std::io::Result<Child>,
     ) -> Result<IsolatedReport, Error> {
         let policy = &self.policy;
         if !policy.allowed_host_imports.is_empty() {
@@ -135,13 +165,7 @@ impl<T: Send + 'static> Sandbox<T> {
 
         let start = Instant::now();
         let setup = |what: &str, e: std::io::Error| Error::Setup(format!("run worker {what}: {e}"));
-        let mut child = Command::new(worker)
-            .env(crate::isolated::WORKER_ENV, crate::isolated::RUN)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| setup("start", e))?;
+        let mut child = start_worker().map_err(|e| setup("start", e))?;
 
         let mut confinement = Vec::new();
         // The worker blocks reading its request, so it does nothing before it
@@ -170,11 +194,15 @@ impl<T: Send + 'static> Sandbox<T> {
             }
         });
         let mut out_pipe = child.stdout.take();
+        // Tells the waiting thread that the worker closed its report pipe,
+        // which it does when it exits.
+        let (closed_tx, closed_rx) = mpsc::channel::<()>();
         let reader = std::thread::spawn(move || {
             let mut v = Vec::new();
             if let Some(s) = out_pipe.as_mut() {
                 let _ = s.read_to_end(&mut v);
             }
+            let _ = closed_tx.send(());
             v
         });
         let mut err_pipe = child.stderr.take();
@@ -188,17 +216,17 @@ impl<T: Send + 'static> Sandbox<T> {
 
         let deadline =
             start + compile_timeout + Duration::from_millis(policy.timeout_ms) + KILL_GRACE;
-        let status = loop {
-            match child.try_wait().map_err(|e| setup("wait", e))? {
-                Some(status) => break Some(status),
-                None if Instant::now() >= deadline => {
+        let status =
+            match closed_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Err(RecvTimeoutError::Timeout) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break None;
+                    None
                 }
-                None => std::thread::sleep(Duration::from_millis(2)),
-            }
-        };
+                // The report pipe is closed: the worker is exiting. A worker that
+                // closed it early and kept running is still killed at the deadline.
+                _ => exit_status_by(&mut child, deadline).map_err(|e| setup("wait", e))?,
+            };
         let _ = feeder.join();
         let out = reader.join().unwrap_or_default();
         let err = err_reader.join().unwrap_or_default();
@@ -239,6 +267,156 @@ impl<T: Send + 'static> Sandbox<T> {
 }
 
 /// Bytes held in a shared budget until dropped.
+/// Starts a run worker: `worker` with the environment that makes
+/// [`crate::compile_worker`] serve one run. It blocks reading its request.
+fn spawn_worker(worker: &Path) -> std::io::Result<Child> {
+    Command::new(worker)
+        .env(crate::isolated::WORKER_ENV, crate::isolated::RUN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
+/// Waits for `child` to exit, killing it at `deadline`. `None` means killed.
+fn exit_status_by(
+    child: &mut Child,
+    deadline: Instant,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Run workers started ahead of time, for [`Sandbox::run_isolated_with`].
+///
+/// Starting a worker process is most of the cost of a small isolated run
+/// (several milliseconds, more on Windows). `RunWorkers` keeps `ready`
+/// workers started and waiting for a request. A run takes one and a
+/// replacement starts in the background, so the next run finds one ready.
+///
+/// Each worker still serves exactly one run and then exits, so no state
+/// passes from one guest to the next. A waiting worker has only started: it
+/// confines itself (Landlock and seccomp on Linux) after it reads its
+/// request, and on Windows it is put in its Job Object when it is taken,
+/// before the request is sent. Waiting workers are killed when `RunWorkers`
+/// is dropped.
+pub struct RunWorkers {
+    program: PathBuf,
+    ready: usize,
+    pool: Arc<Mutex<WaitingWorkers>>,
+}
+
+struct WaitingWorkers {
+    children: Vec<Child>,
+    closed: bool,
+}
+
+impl std::fmt::Debug for RunWorkers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunWorkers")
+            .field("program", &self.program)
+            .field("ready", &self.ready)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RunWorkers {
+    /// Starts `ready` workers running `program`, usually
+    /// [`std::env::current_exe`]; it must call [`crate::compile_worker`] first
+    /// in `main`.
+    pub fn new(program: impl Into<PathBuf>, ready: usize) -> Result<Self, Error> {
+        if ready == 0 {
+            return Err(Error::Setup(
+                "RunWorkers: `ready` must be at least 1".into(),
+            ));
+        }
+        let program = program.into();
+        let mut children = Vec::with_capacity(ready);
+        for _ in 0..ready {
+            match spawn_worker(&program) {
+                Ok(child) => children.push(child),
+                Err(e) => {
+                    for mut c in children {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    return Err(Error::Setup(format!("run worker start: {e}")));
+                }
+            }
+        }
+        Ok(Self {
+            program,
+            ready,
+            pool: Arc::new(Mutex::new(WaitingWorkers {
+                children,
+                closed: false,
+            })),
+        })
+    }
+
+    /// A waiting worker, or a new one if none is waiting. Starts a
+    /// replacement in the background either way.
+    fn take(&self) -> std::io::Result<Child> {
+        let waiting = {
+            let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut found = None;
+            while let Some(mut child) = pool.children.pop() {
+                // A worker that already exited (killed from outside) is no use.
+                if matches!(child.try_wait(), Ok(None)) {
+                    found = Some(child);
+                    break;
+                }
+                let _ = child.wait();
+            }
+            found
+        };
+        self.refill();
+        match waiting {
+            Some(child) => Ok(child),
+            None => spawn_worker(&self.program),
+        }
+    }
+
+    fn refill(&self) {
+        let program = self.program.clone();
+        let pool = Arc::clone(&self.pool);
+        let ready = self.ready;
+        std::thread::spawn(move || {
+            let Ok(mut child) = spawn_worker(&program) else {
+                return;
+            };
+            let mut pool = pool.lock().unwrap_or_else(PoisonError::into_inner);
+            if pool.closed || pool.children.len() >= ready {
+                drop(pool);
+                let _ = child.kill();
+                let _ = child.wait();
+            } else {
+                pool.children.push(child);
+            }
+        });
+    }
+}
+
+impl Drop for RunWorkers {
+    fn drop(&mut self) {
+        let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        pool.closed = true;
+        for mut child in pool.children.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 struct Reservation<'a> {
     shared: &'a crate::SharedBudget,
     bytes: u64,
