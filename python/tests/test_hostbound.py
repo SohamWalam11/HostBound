@@ -33,6 +33,13 @@ def test_fuel_limit_stops_a_loop():
     assert "fuel" in r.detail
 
 
+def test_repr_uses_python_syntax():
+    exited = repr(hostbound.run(ECHO, stdin=b"hello"))
+    assert exited.startswith("RunResult(status='exited', exit_code=3, ")
+    stopped = repr(hostbound.run(SPIN, fuel=100_000))
+    assert stopped.startswith("RunResult(status='stopped', exit_code=None, ")
+
+
 def test_timeout_stops_a_loop():
     r = hostbound.run(SPIN, fuel=2**63, timeout_ms=200)
     assert r.status == "stopped"

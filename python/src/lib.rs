@@ -54,14 +54,14 @@ impl RunResult {
         self.exit_code == Some(0)
     }
 
+    /// Python syntax: `status='exited'`, `exit_code=0` or `exit_code=None`.
     fn __repr__(&self) -> String {
+        let exit_code = self
+            .exit_code
+            .map_or_else(|| "None".to_owned(), |code| code.to_string());
         format!(
-            "RunResult(status={:?}, exit_code={:?}, fuel_consumed={}, peak_memory_bytes={}, elapsed_ms={:.1})",
-            self.status,
-            self.exit_code,
-            self.fuel_consumed,
-            self.peak_memory_bytes,
-            self.elapsed_ms
+            "RunResult(status='{}', exit_code={}, fuel_consumed={}, peak_memory_bytes={}, elapsed_ms={:.1})",
+            self.status, exit_code, self.fuel_consumed, self.peak_memory_bytes, self.elapsed_ms
         )
     }
 }
