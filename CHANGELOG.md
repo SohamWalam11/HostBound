@@ -75,10 +75,21 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
     verify`). A call with `seed` also returns a trace that `hostbound
     replay` repeats exactly.
 
-- `Sandbox::new_pooled`: Wasmtime's pooling allocator, sized from the
-  policy for a given number of concurrent runs. A full pool is an
-  `Error::Setup`. Oversized initial memories and tables are still reported as
-  `MemoryBudget` and `TableLimit` violations.
+- `Policy::instance_pool`: keep async stacks and instance slots for that
+  many concurrent runs in a Wasmtime pooling allocator. Off by default
+  (`0`). Slots are sized from the policy, so the policy's limits still bind
+  first. A module whose declared memories or tables a slot cannot hold, a
+  sandbox with custom host functions and components use per-run allocation
+  as before. A run started while every slot is busy waits for one, before
+  its timeout starts.
+- `Policy::cpu_limit = CpuLimit::Epoch`: bound guest code by the timeout
+  alone, through epoch interruption, instead of fuel. Cheaper on tight
+  loops. Fuel is not counted (`fuel_consumed` is `0`), so it cannot be
+  combined with `deterministic_seed`. `CpuLimit::Fuel` stays the default.
+- `Policy::compiler = Compiler::Winch` (cargo feature `winch`): Wasmtime's
+  baseline compiler, which compiles faster and runs slower.
+- Compile workers build the same engine as the sandbox (stack limit, CPU
+  limit and compiler), so `compile_isolated` works with every mode.
 
 - Kani proofs (`src/proofs.rs`, `.github/workflows/kani.yml`) for four
   invariants:
@@ -98,6 +109,8 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ### Changed
 
+- Core modules are linked once at compile time (`InstancePre`), so each
+  run skips resolving imports. Components already worked this way.
 - WASI clocks step every 100 µs by default (`clock_resolution_ns`). Set it
   to `None` for the previous full-precision clocks.
 

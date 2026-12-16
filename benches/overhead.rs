@@ -79,7 +79,6 @@ fn bench(c: &mut Criterion) {
         sandbox
     };
     let sandbox = with_tick(Sandbox::new(policy()).unwrap());
-    let pooled = with_tick(Sandbox::new_pooled(policy(), 16).unwrap());
 
     for (name, wat) in [
         ("startup", EMPTY),
@@ -98,13 +97,20 @@ fn bench(c: &mut Criterion) {
                 assert!(matches!(r.outcome, hostbound::Outcome::Exited(0)));
             })
         });
-        let in_pool = pooled.compile(wat.as_bytes()).unwrap();
-        g.bench_function("hostbound_pooled", |b| {
-            b.iter(|| {
-                let r = pooled.run(&in_pool, "_start", b"", 0).unwrap();
-                assert!(matches!(r.outcome, hostbound::Outcome::Exited(0)));
-            })
-        });
+        // The optional modes, on modules without host functions (a sandbox
+        // with custom host functions does not use the pool).
+        if name != "hostcalls_100k" {
+            for (mode, p) in modes() {
+                let s = Sandbox::<u64>::new(p).unwrap();
+                let m = s.compile(wat.as_bytes()).unwrap();
+                g.bench_function(mode, |b| {
+                    b.iter(|| {
+                        let r = s.run(&m, "_start", b"", 0).unwrap();
+                        assert!(matches!(r.outcome, hostbound::Outcome::Exited(0)));
+                    })
+                });
+            }
+        }
         g.finish();
     }
 
@@ -115,7 +121,40 @@ fn bench(c: &mut Criterion) {
     g.bench_function("hostbound_compile", |b| {
         b.iter(|| sandbox.compile(COMPUTE.as_bytes()).unwrap())
     });
+    #[cfg(feature = "winch")]
+    {
+        let winch = Sandbox::<u64>::new(Policy {
+            compiler: hostbound::Compiler::Winch,
+            ..policy()
+        })
+        .unwrap();
+        g.bench_function("hostbound_compile_winch", |b| {
+            b.iter(|| winch.compile(COMPUTE.as_bytes()).unwrap())
+        });
+    }
     g.finish();
+}
+
+/// `(bench id, policy)` for each optional speed mode.
+fn modes() -> Vec<(&'static str, Policy)> {
+    let pool = Policy {
+        instance_pool: 4,
+        ..policy()
+    };
+    let epoch = Policy {
+        cpu_limit: hostbound::CpuLimit::Epoch,
+        ..policy()
+    };
+    let both = Policy {
+        instance_pool: 4,
+        cpu_limit: hostbound::CpuLimit::Epoch,
+        ..policy()
+    };
+    vec![
+        ("hostbound_pool", pool),
+        ("hostbound_epoch", epoch),
+        ("hostbound_pool_epoch", both),
+    ]
 }
 
 /// `tests/fixtures/components/echo.wasm`: upper-cases stdin, exits 3.

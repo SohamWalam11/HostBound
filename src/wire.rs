@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::error::ViolationKind;
-use crate::policy::{Policy, Preopen, WasiPolicy};
+use crate::policy::{Compiler, CpuLimit, Policy, Preopen, WasiPolicy};
 
 /// Largest single field the reader accepts, so a corrupt length cannot make
 /// it allocate without bound.
@@ -136,6 +136,9 @@ pub(crate) fn write_policy(w: &mut Writer, p: &Policy) -> Result<(), String> {
         deterministic_seed,
         clock_resolution_ns,
         compile_cache,
+        cpu_limit,
+        compiler,
+        instance_pool,
     } = p;
     w.u64(*fuel)
         .u64(*timeout_ms)
@@ -155,7 +158,10 @@ pub(crate) fn write_policy(w: &mut Writer, p: &Policy) -> Result<(), String> {
     }
     w.opt_u64(*deterministic_seed)
         .opt_u64(*clock_resolution_ns)
-        .bool(*compile_cache);
+        .bool(*compile_cache)
+        .bool(*cpu_limit == CpuLimit::Epoch)
+        .bool(*compiler == Compiler::Winch)
+        .u64(u64::from(*instance_pool));
     let Some(wasi) = wasi else {
         w.bool(false);
         return Ok(());
@@ -230,6 +236,17 @@ pub(crate) fn read_policy(r: &mut Reader<'_>) -> Result<Policy, String> {
     let deterministic_seed = r.opt_u64()?;
     let clock_resolution_ns = r.opt_u64()?;
     let compile_cache = r.bool()?;
+    let cpu_limit = if r.bool()? {
+        CpuLimit::Epoch
+    } else {
+        CpuLimit::Fuel
+    };
+    let compiler = if r.bool()? {
+        Compiler::Winch
+    } else {
+        Compiler::Cranelift
+    };
+    let instance_pool = u32::try_from(r.u64()?).map_err(|e| e.to_string())?;
     let wasi = if r.bool()? {
         let args = (0..r.usize()?).map(|_| r.str()).collect::<Result<_, _>>()?;
         let env = (0..r.usize()?)
@@ -286,6 +303,9 @@ pub(crate) fn read_policy(r: &mut Reader<'_>) -> Result<Policy, String> {
         deterministic_seed,
         clock_resolution_ns,
         compile_cache,
+        cpu_limit,
+        compiler,
+        instance_pool,
     })
 }
 
@@ -331,6 +351,9 @@ mod tests {
         p.allow_host_import("host", "log");
         p.deterministic_seed = Some(9);
         p.clock_resolution_ns = None;
+        p.cpu_limit = CpuLimit::Epoch;
+        p.compiler = Compiler::Winch;
+        p.instance_pool = 3;
         let w = p.enable_wasi();
         w.args = vec!["a".into(), "b c".into()];
         w.env = vec![("K".into(), "V".into())];

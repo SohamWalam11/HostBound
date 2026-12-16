@@ -18,7 +18,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::budget::{HostBudget, Limiter};
 use crate::error::{DeniedImport, Error, Violation};
-use crate::sandbox::{Outcome, RunReport, Sandbox, arm_store, classify};
+use crate::sandbox::{Outcome, RunReport, Sandbox, arm_store, classify, fuel_used};
 
 /// Core instances, tables and memories a component may create at least. A
 /// component is made of several core instances (adapters, shims), so the
@@ -226,7 +226,7 @@ fn report<T>(
     _start: Instant,
     elapsed: std::time::Duration,
 ) -> Result<RunReport<T>, Error> {
-    let fuel_left = store.get_fuel().unwrap_or(0);
+    let fuel_consumed = fuel_used(&store, policy);
     let state = store.into_data();
     let stdout = stdout.contents().to_vec();
     let stderr = stderr.contents().to_vec();
@@ -236,7 +236,7 @@ fn report<T>(
         stderr_truncated: stderr.len() >= policy.stderr_limit_bytes,
         stdout,
         stderr,
-        fuel_consumed: policy.fuel.saturating_sub(fuel_left),
+        fuel_consumed,
         peak_budget_bytes: state.limiter.budget.peak(),
         elapsed,
         data: state.data,

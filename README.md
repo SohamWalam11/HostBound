@@ -700,18 +700,19 @@ The per-run cost matters only above tens of thousands of runs per second.
 A fresh compile worker costs 5–13 ms per module; a reused one costs about
 as much as compiling in process.
 
-### Many guests per process: `Sandbox::new_pooled`
+### Many guests per process: `Policy::instance_pool`
 
-`Sandbox::new_pooled(policy, concurrent_runs)` switches Wasmtime to its
-pooling allocator. The pool is sized from the policy: `concurrent_runs`
-slots, each with room for the policy's instances, memories, tables and one
-stack. Memories and tables are reserved once and then reused, zeroed, by
-later runs, instead of being mapped and unmapped on every run. The audit
-suite gives the same results as with the default allocator:
-- A module whose memories or tables start larger than the policy allows is
-  still reported as `MemoryBudget` or `TableLimit`, now at compile time.
-- When all `concurrent_runs` slots are busy, a run fails with
-  `Error::Setup`. It does not wait for a slot, and the guest is not blamed.
+`Policy::instance_pool = n` (off by default) gives core modules Wasmtime's
+pooling allocator, with `n` slots sized from the policy: each holds the
+policy's memories, tables and one async stack, and a slot's memory is the
+byte budget rounded up to a page. Memories and tables are reserved once and
+reused, zeroed, by later runs, instead of being mapped and unmapped on every
+run. The audit suites give the same results as with the default allocator:
+- A module whose memories or tables a slot cannot hold, a sandbox with
+  custom host functions and components use per-run allocation as before, so
+  their outcomes do not change.
+- When all `n` slots are busy, a run waits for one before its timeout
+  starts. The guest is not blamed for the wait.
 
 The cost is address space: each slot reserves about 4 GiB plus guard pages
 per memory on 64-bit hosts, even when idle. Almost none of that is
@@ -720,7 +721,7 @@ committed.
 Measured on Windows, `startup` in `cargo bench --bench overhead` (empty
 module, hostbound 0.1.4):
 
-| Plain Wasmtime | `Sandbox::new` | `Sandbox::new_pooled` |
+| Plain Wasmtime | `Sandbox::new` | pooled |
 |---|---|---|
 | 4.2 µs | 53.6 µs | 52.9 µs |
 

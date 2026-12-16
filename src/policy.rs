@@ -104,6 +104,58 @@ pub struct Policy {
     /// can write to that directory can make the host run native code, so
     /// enable it only where the user's cache directory is private to them.
     pub compile_cache: bool,
+
+    /// How guest CPU time is bounded. [`CpuLimit::Fuel`] (the default) is a
+    /// deterministic instruction count. [`CpuLimit::Epoch`] bounds guest code by
+    /// [`Policy::timeout_ms`] alone and is cheaper on tight loops.
+    pub cpu_limit: CpuLimit,
+
+    /// Which compiler turns Wasm into native code. [`Compiler::Cranelift`] (the
+    /// default) produces fast code. [`Compiler::Winch`] compiles faster and runs
+    /// slower; it needs the `winch` cargo feature.
+    pub compiler: Compiler,
+
+    /// Number of concurrent core-module runs to keep resources for in a
+    /// Wasmtime pooling allocator. `0` (the default) allocates per run.
+    ///
+    /// The pool keeps async stacks and instance slots between runs, which
+    /// mostly saves time on Linux and macOS. Limits and outcomes do not change:
+    /// a module the pool cannot hold, a sandbox with custom host functions and
+    /// components all use per-run allocation. A run started while every slot is
+    /// busy waits for one to free up. Each slot reserves virtual address space
+    /// (several GiB per memory on 64-bit hosts) but commits memory only as used.
+    pub instance_pool: u32,
+}
+
+/// How guest CPU time is bounded (see [`Policy::cpu_limit`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum CpuLimit {
+    /// Wasmtime fuel: [`Policy::fuel`] instructions, and the timeout. The
+    /// result is the same on every machine, and
+    /// [`RunReport::fuel_consumed`](crate::RunReport::fuel_consumed) measures
+    /// the cost.
+    #[default]
+    Fuel,
+    /// Epoch interruption: guest code checks a counter at loop heads and
+    /// function entries and stops at [`Policy::timeout_ms`]. Fuel is not
+    /// counted, so `fuel_consumed` is `0`, the stopping point depends on the
+    /// machine, and it cannot be combined with
+    /// [`Policy::deterministic_seed`].
+    Epoch,
+}
+
+/// Which compiler a sandbox uses (see [`Policy::compiler`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum Compiler {
+    /// Cranelift, Wasmtime's optimizing compiler.
+    #[default]
+    Cranelift,
+    /// Winch, Wasmtime's baseline compiler. Needs the `winch` cargo feature.
+    Winch,
 }
 
 /// WASI preview 1 permissions.
@@ -188,6 +240,9 @@ impl Default for Policy {
             deterministic_seed: None,
             clock_resolution_ns: Some(100_000),
             compile_cache: false,
+            cpu_limit: CpuLimit::Fuel,
+            compiler: Compiler::Cranelift,
+            instance_pool: 0,
         }
     }
 }
@@ -215,6 +270,9 @@ pub(crate) const MAX_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 /// Bounds for [`Policy::max_wasm_stack_bytes`].
 pub(crate) const MIN_STACK: usize = 16 * 1024;
 pub(crate) const MAX_STACK: usize = 64 * 1024 * 1024;
+/// Upper bound for [`Policy::instance_pool`]. Each slot reserves virtual
+/// address space, so a larger pool could exhaust it.
+const MAX_POOL: u32 = 1024;
 
 impl Policy {
     /// The strict profile. Same as [`Policy::default`].
@@ -286,6 +344,21 @@ impl Policy {
                 "compile_cache",
                 "needs hostbound built with the `cache` feature".into(),
             );
+        }
+        if self.compiler == Compiler::Winch && !cfg!(feature = "winch") {
+            bad(
+                "compiler",
+                "`winch` needs hostbound built with the `winch` feature".into(),
+            );
+        }
+        if self.cpu_limit == CpuLimit::Epoch && self.deterministic_seed.is_some() {
+            bad(
+                "cpu_limit",
+                "`epoch` does not count fuel, so runs cannot be reproduced; use `fuel` with `deterministic_seed`".into(),
+            );
+        }
+        if self.instance_pool > MAX_POOL {
+            bad("instance_pool", format!("must be at most {MAX_POOL}"));
         }
         for (module, name) in &self.allowed_host_imports {
             if module.is_empty() || name.is_empty() {
@@ -401,6 +474,40 @@ mod tests {
             read_only: true,
         };
         p.enable_wasi().preopens = vec![pre.clone(), pre];
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn epoch_cannot_be_deterministic() {
+        let p = Policy {
+            cpu_limit: CpuLimit::Epoch,
+            deterministic_seed: Some(1),
+            ..Policy::default()
+        };
+        assert!(p.validate().is_err());
+        let p = Policy {
+            cpu_limit: CpuLimit::Epoch,
+            ..Policy::default()
+        };
+        assert_eq!(p.validate(), Ok(()));
+    }
+
+    #[test]
+    fn rejects_huge_pool() {
+        let p = Policy {
+            instance_pool: MAX_POOL + 1,
+            ..Policy::default()
+        };
+        assert!(p.validate().is_err());
+    }
+
+    #[cfg(not(feature = "winch"))]
+    #[test]
+    fn winch_needs_the_feature() {
+        let p = Policy {
+            compiler: Compiler::Winch,
+            ..Policy::default()
+        };
         assert!(p.validate().is_err());
     }
 

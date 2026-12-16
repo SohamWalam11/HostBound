@@ -168,6 +168,17 @@ on random inputs, weighted toward boundary values.
   functions. A component is allowed at least 32 core instances, tables and
   memories, because ordinary components are made of several. The byte budget
   still bounds what they allocate.
+- **Instance pool (`Policy::instance_pool`, off by default).** Async stacks
+  are kept between runs and not zeroed, so a stack can hold data from an
+  earlier run. Guest code cannot read the native stack, so this matters only
+  if a host function leaks uninitialized stack memory to a guest. Linear
+  memories and tables are reset between runs as Wasmtime always does. All
+  limits stay in force: slots are sized from the policy and the limiter runs
+  as usual.
+- **Epoch CPU limit (`CpuLimit::Epoch`).** Guest code is stopped by the
+  timeout alone, at a loop head or function entry after the next epoch tick
+  (1 ms). There is no instruction count, so the stopping point and
+  `fuel_consumed` (always `0`) say nothing about cost.
 - **Memory safety inside the guest.** The sandbox keeps a guest away from
   the host, not from itself. Linear memory has no guard pages between
   objects, no stack canaries and no ASLR, so a buffer overflow in C, C++ or
