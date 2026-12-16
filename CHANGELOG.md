@@ -89,6 +89,20 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
   The same harnesses run as randomized tests under `cargo test`.
 
+### Security
+
+- Wasmtime 51.0.1 in the lockfiles, so the CLI binaries, the container image
+  and the Python wheels build with the fixes for Wasmtime's 2026-12-04
+  advisories. These include fuel amplification through Cranelift's loop
+  optimisation (GHSA-pv4f-cfmc-gph7), host calls on lists of zero-sized types
+  that cost no fuel (GHSA-fc7q-w4mv-833p), missing Spectre guards on
+  `memory.copy` and `memory.fill` (GHSA-2w65-gj86-pqc2) and two Cranelift
+  code-generation bugs (GHSA-wpp4-fx5c-2pjv, GHSA-grwg-pjfq-cww7).
+- `wiggle` is required as `51` instead of `=51.0.0`. The exact pin held
+  Wasmtime at 51.0.0 for every crate that depends on hostbound.
+- A new Audit workflow checks the shipped lockfiles against the RustSec
+  database on every change and weekly.
+
 ### Fixed
 
 - `memory.grow` and `table.grow` past the memory's or table's own declared
