@@ -912,7 +912,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hostbound"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "arbitrary",
  "criterion",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "hostbound-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64",
  "clap",
@@ -2246,9 +2246,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-winch"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a688d9161283a1601a4f3c0d4b4add931f2076c206b8d7d65c58892589f9801f"
+checksum = "f07ec416bf520709a00c828e1dce34c9887083152046086435a0ae36598c4ae0"
 dependencies = [
  "cranelift-codegen",
  "gimli",
@@ -2394,9 +2394,9 @@ dependencies = [
 
 [[package]]
 name = "winch-codegen"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a1838b944ac4577e3fd74ebb7e60b0aebaa8708b628c75231deac8a9870997c"
+checksum = "14050ef570635a34a6ce87ed33ef2fdbf601f46c3b99289aed8764a16027f620"
 dependencies = [
  "cranelift-assembler-x64",
  "cranelift-codegen",

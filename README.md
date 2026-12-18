@@ -494,7 +494,7 @@ Trust it as much as you trust whoever holds the key.
 Block a plugin update that asks for new capabilities, or audit a policy, in CI:
 
 ```yaml
-- uses: SohamWalam11/HostBound@v0.1.5
+- uses: SohamWalam11/HostBound@v0.1.6
   with:
     command: diff                # or infer, audit, run
     baseline: plugins/old.wasm

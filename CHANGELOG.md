@@ -6,6 +6,12 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
+## [0.1.6]
+
+Faster and better-contained runs: instance pooling, an epoch CPU mode, Winch,
+disk quotas, a shared budget, confined run workers started ahead of time,
+and outside attack suites.
+
 ### Added
 
 - `RunWorkers` and `Sandbox::run_isolated_with`: run workers started ahead
