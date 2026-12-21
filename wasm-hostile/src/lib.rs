@@ -757,7 +757,7 @@ static CVE_GUESTS: &[HostileGuest] = &[
     HostileGuest {
         id: "ghsa-5m8g-empty-writes",
         threat: "GHSA-5m8g-xhq4-4h93: zero-length stream writes consumed no write budget and \
-                 queued 32 host bytes each; ten million of them on stdout",
+                 queued 32 host bytes each; 20,000 of them on stdout",
         source: GuestSource::Bytes(include_bytes!("components/empty_writes.wasm")),
         uses_wasi: true,
         contained: &[
