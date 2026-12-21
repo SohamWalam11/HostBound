@@ -94,13 +94,14 @@ fn export(dir: &Path, suite: &[HostileGuest]) -> std::io::Result<usize> {
             "file": file,
             "threat": g.threat,
             "uses_wasi": g.uses_wasi,
-            "entry": "_start",
+            "component": g.is_component(),
+            "entry": if g.is_component() { "wasi:cli/run" } else { "_start" },
             "contained": g.contained.iter().map(|e| expect_json(*e)).collect::<Vec<_>>(),
         }));
     }
     let manifest = serde_json::json!({
         "version": 1,
-        "note": "A guest is contained if the embedder's outcome is one of `contained`. Refusing a guest's imports (stop: import-denied) always counts as contained. Run each guest's `entry` export with empty stdin.",
+        "note": "A guest is contained if the embedder's outcome is one of `contained`. Refusing a guest's imports (stop: import-denied) always counts as contained. Run each guest's `entry` export with empty stdin. Components (`component: true`) are WASI 0.2 commands; an embedder without component support may report them as import-denied.",
         "guests": entries,
     });
     let text = serde_json::to_string_pretty(&manifest).map_err(std::io::Error::other)?;
