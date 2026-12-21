@@ -6,6 +6,17 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
+### Added
+
+- `hostile::cve_guests` grows from 3 to 24 guests. The new 21 reproduce the
+  triggers of published resource-exhaustion, fuel-bypass and confinement
+  advisories: the CVE-2026-27204 class and its follow-ups in Wasmtime, and
+  the same primitives in Wasmer, WAMR and WasmEdge. Three are WASI 0.2
+  components.
+- `HostileGuest::is_component`, and a `component` field in the
+  `wasm-hostile export` manifest. `hostile::audit_guests` runs component
+  guests through `Sandbox::compile_component`.
+
 ## [0.1.6]
 
 Faster and better-contained runs: instance pooling, an epoch CPU mode, Winch,

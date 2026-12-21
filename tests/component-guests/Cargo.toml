@@ -11,3 +11,7 @@ description = "WASI 0.2 test guests for hostbound. Regenerate the fixtures with 
 [profile.release]
 opt-level = "s"
 strip = true
+
+[dependencies]
+# Raw WASI 0.2 calls that std does not expose (write-zeroes, empty writes).
+wasip2 = "1"

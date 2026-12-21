@@ -30,9 +30,16 @@ pub fn audit_guests<T: Send + 'static>(
 ) -> AuditReport {
     let max_wall = Duration::from_millis(sandbox.policy().timeout_ms) + Duration::from_secs(1);
     audit_guests_with(suite, max_wall, |g| {
-        let result = sandbox
-            .compile(&g.bytes())
-            .and_then(|m| sandbox.run(&m, "_start", b"", data()));
+        let bytes = g.bytes();
+        let result = if g.is_component() {
+            sandbox
+                .compile_component(&bytes)
+                .and_then(|c| sandbox.run_component(&c, b"", data()))
+        } else {
+            sandbox
+                .compile(&bytes)
+                .and_then(|m| sandbox.run(&m, "_start", b"", data()))
+        };
         observe(&result)
     })
 }

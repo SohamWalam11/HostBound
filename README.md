@@ -603,9 +603,32 @@ it joins its Job Object when taken), and waiting workers are killed when
 `RunWorkers` is dropped.
 
 `hostile::audit_guests(&sandbox, hostile::cve_guests(), ..)` (or
-`hostbound audit --cves`) runs regression guests for published Wasmtime
-vulnerabilities: CVE-2023-26489 (a 35-bit address on x86_64), CVE-2024-51745
-(Windows device names) and CVE-2025-53901 (a host panic after `fd_renumber`).
+`hostbound audit --cves`) runs 24 regression guests for published runtime
+vulnerabilities, each reproducing one advisory's trigger:
+
+- Wasmtime memory safety and confinement: CVE-2023-26489 (a 35-bit address on
+  x86_64), CVE-2024-51745 (Windows device names), CVE-2025-53901 (a host
+  panic after `fd_renumber`), GHSA-f2pq-268w-886c (drive-prefixed paths).
+- The resource-exhaustion class of CVE-2026-27204 (GHSA-852m-cvvp-9p4w):
+  amplified iovecs, a 16 MiB path, a 4 GiB `fd_readdir` length, the
+  `fd_renumber` descriptor leak (CVE-2026-54786), 64-bit table growth
+  (CVE-2026-44216), component handle floods (GHSA-q554-3cjc-rx7p), stdout
+  `write-zeroes` (CVE-2026-115381) and empty stream writes
+  (GHSA-5m8g-xhq4-4h93).
+- Fuel and time bypasses: the `poll_oneoff` flood in preview 1 and preview 0
+  (CVE-2026-115380), `call_ref` in `try_table` (CVE-2026-115390), loop-invariant
+  code motion (GHSA-pv4f-cfmc-gph7) and interrupted bulk memory
+  (CVE-2026-104855).
+- The same primitives as reported against other runtimes: Wasmer's
+  `random_get` and `poll_oneoff` allocations (GHSA-p7h3-r7cm-8wrm,
+  GHSA-xprp-5pr8-379j), a WAMR `memory.fill` hang (CVE-2025-58749), and
+  WasmEdge's iovec wrap (CVE-2025-69261), null `ref.cast` (CVE-2026-88612)
+  and `..` symlink (GHSA-6376-4g4v-95wh).
+
+Three of them are WASI 0.2 components; the audit runs those through
+`compile_component`. hostbound's default policy contains all 24. The
+`call_ref` and `ref.cast` guests are refused as invalid, because hostbound
+does not enable the exceptions and GC proposals.
 
 `hostile::resource_guests()` (or `hostbound audit --resource`) are the host
 resource-isolation attacks of Yu et al., *Exploring and Exploiting the
