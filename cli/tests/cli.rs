@@ -390,8 +390,9 @@ fn audit_cves_runs_the_regression_guests() {
     let out = hostbound().args(["audit", "--cves"]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{text}");
+    let n = hostbound::hostile::cve_guests().len();
     assert!(
-        text.contains("cve-2023-26489-amode") && text.contains("3 of 3 contained"),
+        text.contains("cve-2023-26489-amode") && text.contains(&format!("{n} of {n} contained")),
         "{text}"
     );
 }
