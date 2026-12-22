@@ -26,7 +26,7 @@ serde_json = { version = "1.0.157", optional = true }
 getrandom = { version = "0.4", optional = true }
 wasmparser = { version = "0.263", default-features = false, features = ["std", "component-model"] }
 tokio = { version = "1.51", default-features = false, features = ["rt", "time", "net", "sync"] }
-wasmtime = { version = "51", default-features = false, features = ["async", "cranelift", "runtime", "std", "wat", "parallel-compilation", "pooling-allocator"] }
+wasmtime = { version = "51", default-features = false, features = ["async", "call-hook", "cranelift", "runtime", "std", "wat", "parallel-compilation", "pooling-allocator"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p1", "p2"] }
 # The guest-memory types of wasmtime-wasi's preview 1 functions (disk quotas).
 wiggle = { version = "51", default-features = false, features = ["wasmtime"] }
