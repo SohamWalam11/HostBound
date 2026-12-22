@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use wasmtime::component::ResourceTableError;
 use wasmtime::{
-    AsContextMut, CallHook, Caller, Config, Engine, ExternType, InstanceAllocationStrategy,
-    InstancePre, IntoFunc, Linker, Module, PoolingAllocationConfig, Store, Trap,
+    AsContext, AsContextMut, CallHook, Caller, Config, Engine, ExternType,
+    InstanceAllocationStrategy, InstancePre, IntoFunc, Linker, Module, PoolingAllocationConfig,
+    Store, Trap,
 };
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
@@ -136,6 +137,11 @@ impl<T> SandboxState<T> {
         self.limiter.release(bytes);
     }
 
+    /// Adds `fuel` to the host-call fuel this run owes.
+    pub(crate) fn charge_host_fuel(&mut self, fuel: u64) {
+        self.limiter.host_fuel = self.limiter.host_fuel.saturating_add(fuel);
+    }
+
     pub(crate) fn max_hostcall_bytes(&self) -> usize {
         self.max_hostcall_bytes
     }
@@ -215,7 +221,7 @@ impl<T: Send + 'static> Sandbox<T> {
         let spec = CodeSpec::of(&policy);
         let engine = engine_for(spec, policy.compile_cache)?;
 
-        let linker = core_linker(&engine, policy.wasi.is_some())?;
+        let linker = core_linker(&engine, &policy)?;
         let mut provided = BTreeSet::new();
         if policy.wasi.is_some() {
             provided.extend(wasi_p1_functions(&engine)?);
@@ -581,7 +587,7 @@ impl<T: Send + 'static> Sandbox<T> {
         let state = self.state(wasi, data);
         let mut store = Store::new(engine, state);
         store.limiter(|s| &mut s.limiter);
-        let (timeout, start) = arm_store(&mut store, policy)?;
+        let (timeout, start) = arm_store(&mut store, policy, |s| &mut s.limiter)?;
 
         // Guest code yields every YIELD_FUEL units (or every epoch tick), so
         // the Tokio timeout stops it as well as WASI host calls that are
@@ -619,7 +625,7 @@ impl<T: Send + 'static> Sandbox<T> {
             }
         };
 
-        let fuel_consumed = fuel_used(&store, policy);
+        let fuel_consumed = fuel_used(&store, policy, store.data().limiter.host_fuel);
         let state = store.into_data();
         let stdout = stdout.contents().to_vec();
         let stderr = stderr.contents().to_vec();
@@ -754,6 +760,7 @@ impl<T: Send + 'static> Sandbox<T> {
 pub(crate) fn arm_store<S: 'static>(
     store: &mut Store<S>,
     policy: &Policy,
+    limiter: fn(&mut S) -> &mut Limiter,
 ) -> Result<(Duration, Instant), Error> {
     match policy.cpu_limit {
         CpuLimit::Fuel => {
@@ -777,9 +784,28 @@ pub(crate) fn arm_store<S: 'static>(
     // `fd_write` to a full stdout ran a second past its deadline. Refusing
     // every host call after the deadline bounds that by one call.
     let (deadline, limit_ms) = (start + timeout, policy.timeout_ms);
-    store.call_hook(move |_, hook| {
-        if matches!(hook, CallHook::CallingHost) && Instant::now() >= deadline {
+    // Policy::host_call_fuel, under CpuLimit::Fuel: a debt kept beside the
+    // store's fuel, which a call hook cannot change. The run stops once the
+    // two together exceed the policy's fuel.
+    let host_call_fuel = match policy.cpu_limit {
+        CpuLimit::Fuel => policy.host_call_fuel,
+        CpuLimit::Epoch => 0,
+    };
+    let fuel = policy.fuel;
+    store.call_hook(move |mut s, hook| {
+        if !matches!(hook, CallHook::CallingHost) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
             return Err(Violation::Timeout { limit_ms }.into());
+        }
+        if host_call_fuel > 0 {
+            let used = fuel.saturating_sub(s.as_context().get_fuel()?);
+            let debt = &mut limiter(s.data_mut()).host_fuel;
+            *debt = debt.saturating_add(host_call_fuel);
+            if used.saturating_add(*debt) > fuel {
+                return Err(Trap::OutOfFuel.into());
+            }
         }
         Ok(())
     });
@@ -791,10 +817,15 @@ enum Failure {
     Wasm(wasmtime::Error),
 }
 
-/// Fuel a run used: `0` under [`CpuLimit::Epoch`], which counts none.
-pub(crate) fn fuel_used<S>(store: &Store<S>, policy: &Policy) -> u64 {
+/// Fuel a run used, including `host_fuel` charged for host calls, at most
+/// the policy's fuel: `0` under [`CpuLimit::Epoch`], which counts none.
+pub(crate) fn fuel_used<S>(store: &Store<S>, policy: &Policy, host_fuel: u64) -> u64 {
     match policy.cpu_limit {
-        CpuLimit::Fuel => policy.fuel.saturating_sub(store.get_fuel().unwrap_or(0)),
+        CpuLimit::Fuel => policy
+            .fuel
+            .saturating_sub(store.get_fuel().unwrap_or(0))
+            .saturating_add(host_fuel)
+            .min(policy.fuel),
         CpuLimit::Epoch => 0,
     }
 }
@@ -1006,13 +1037,16 @@ fn config_for(spec: CodeSpec, cache: bool) -> Result<Config, Error> {
 /// The core-module linker: WASI p1 (async) when the policy enables it.
 fn core_linker<T: Send + 'static>(
     engine: &Engine,
-    wasi: bool,
+    policy: &Policy,
 ) -> Result<Linker<SandboxState<T>>, Error> {
     let mut linker = Linker::new(engine);
-    if wasi {
+    if policy.wasi.is_some() {
         p1::add_to_linker_async(&mut linker, |s: &mut SandboxState<T>| &mut s.wasi)
             .map_err(setup)?;
         crate::disk_quota::shadow_p1(&mut linker).map_err(setup)?;
+        if policy.host_call_fuel > 0 && policy.cpu_limit == CpuLimit::Fuel {
+            crate::disk_quota::charge_poll_p1(&mut linker, policy.host_call_fuel).map_err(setup)?;
+        }
     }
     Ok(linker)
 }
@@ -1042,7 +1076,7 @@ impl<T: Send + 'static> Pool<T> {
         config.allocation_strategy(InstanceAllocationStrategy::Pooling(cfg));
         let engine =
             Engine::new(&config).map_err(|e| Error::Setup(format!("instance pool: {e:#}")))?;
-        let linker = core_linker(&engine, policy.wasi.is_some())?;
+        let linker = core_linker(&engine, policy)?;
         Ok(Self {
             engine,
             linker,

@@ -302,6 +302,37 @@ pub(crate) fn shadow_p1<T: Send + 'static>(
     Ok(())
 }
 
+/// Charges `cost` host-call fuel per `poll_oneoff` subscription, whose host
+/// work grows with their number (CVE-2026-115380). The call itself is
+/// charged by the sandbox's call hook. Call after [`shadow_p1`].
+pub(crate) fn charge_poll_p1<T: Send + 'static>(
+    linker: &mut Linker<SandboxState<T>>,
+    cost: u64,
+) -> wasmtime::Result<()> {
+    linker.allow_shadowing(true);
+    linker.func_wrap_async(
+        "wasi_snapshot_preview1",
+        "poll_oneoff",
+        move |mut c: Caller<'_, SandboxState<T>>, (input, out, n, events): (i32, i32, i32, i32)| {
+            Box::new(async move {
+                let (mem, s) = split(&mut c)?;
+                s.charge_host_fuel(cost.saturating_mul(u64::from(n as u32)));
+                p1::poll_oneoff(
+                    &mut s.wasi,
+                    &mut GuestMemory::Unshared(mem),
+                    input,
+                    out,
+                    n,
+                    events,
+                )
+                .await
+            })
+        },
+    )?;
+    linker.allow_shadowing(false);
+    Ok(())
+}
+
 /// The guest's memory and the run's state, borrowed together, prepared as
 /// wiggle's own wrapper prepares them (including the per-call hostcall fuel,
 /// without which every call fails with `ENOMEM`).

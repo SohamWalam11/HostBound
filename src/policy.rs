@@ -125,6 +125,20 @@ pub struct Policy {
     /// busy waits for one to free up. Each slot reserves virtual address space
     /// (several GiB per memory on 64-bit hosts) but commits memory only as used.
     pub instance_pool: u32,
+
+    /// Fuel charged for each host call, on top of the guest's own
+    /// instructions, and once more for each `poll_oneoff` subscription. `0`
+    /// (the default) charges nothing. Applies to [`CpuLimit::Fuel`] only.
+    ///
+    /// Fuel counts guest instructions. Time a guest spends inside host calls
+    /// is bounded by [`Policy::timeout_ms`] but not by fuel: a loop of cheap
+    /// calls can spend 1,000 to 500,000 times more time per unit of fuel than
+    /// guest code does (`path_filestat_get` and `poll_oneoff` are the worst).
+    /// Set this so fuel also bounds host work: about 3,000 per microsecond a
+    /// call may take keeps a call as cheap per unit of fuel as guest code.
+    /// [`RunReport::fuel_consumed`](crate::RunReport::fuel_consumed) includes
+    /// the charges.
+    pub host_call_fuel: u64,
 }
 
 /// How guest CPU time is bounded (see [`Policy::cpu_limit`]).
@@ -243,6 +257,7 @@ impl Default for Policy {
             cpu_limit: CpuLimit::Fuel,
             compiler: Compiler::Cranelift,
             instance_pool: 0,
+            host_call_fuel: 0,
         }
     }
 }
@@ -355,6 +370,12 @@ impl Policy {
             bad(
                 "cpu_limit",
                 "`epoch` does not count fuel, so runs cannot be reproduced; use `fuel` with `deterministic_seed`".into(),
+            );
+        }
+        if self.cpu_limit == CpuLimit::Epoch && self.host_call_fuel > 0 {
+            bad(
+                "host_call_fuel",
+                "`epoch` does not count fuel; use `fuel` to charge host calls".into(),
             );
         }
         if self.instance_pool > MAX_POOL {

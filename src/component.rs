@@ -187,7 +187,7 @@ impl<T: Send + 'static> Sandbox<T> {
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limiter);
         store.set_max_component_handles(max_resources);
-        let (timeout, start) = arm_store(&mut store, policy)?;
+        let (timeout, start) = arm_store(&mut store, policy, |s| &mut s.limiter)?;
 
         let run = async {
             // The pre-linked form exists for components this sandbox (same
@@ -226,7 +226,7 @@ fn report<T>(
     _start: Instant,
     elapsed: std::time::Duration,
 ) -> Result<RunReport<T>, Error> {
-    let fuel_consumed = fuel_used(&store, policy);
+    let fuel_consumed = fuel_used(&store, policy, store.data().limiter.host_fuel);
     let state = store.into_data();
     let stdout = stdout.contents().to_vec();
     let stderr = stderr.contents().to_vec();
