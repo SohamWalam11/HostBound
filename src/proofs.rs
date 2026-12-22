@@ -258,8 +258,11 @@ harness! {
 // The memory budget's invariant, `used <= peak <= limit`, for sequences of
 // any length, by induction: `new` establishes it, and `charge` and
 // `release` each keep it from every state that satisfies it. Unlike
-// `budget_stays_within_its_limit`, which follows 4 operations, these need
-// no unwinding bound.
+// `budget_stays_within_its_limit`, which follows 4 operations, these follow
+// one. `charge` still needs a small unwinding bound: dropping its error runs
+// the drop glue of every `Violation` variant, and CBMC unrolls the loop over
+// a `Vec<DeniedImport>` without end unless told to stop. That variant is
+// never built here, so a bound of 2 holds (the unwinding assertion checks it).
 
 harness! {
     fn new_budget_satisfies_the_invariant() {
@@ -270,6 +273,7 @@ harness! {
 }
 
 harness! {
+    #[cfg_attr(kani, kani::unwind(2))]
     fn charge_keeps_the_invariant() {
         let Some(mut b) = HostBudget::from_parts(any(), any(), any()) else {
             continue;
