@@ -56,6 +56,43 @@ This writes `<id>.wasm` for every guest and a `manifest.json` describing each on
 Run each guest's `entry` export with empty stdin, and compare your embedder's outcome with
 `contained`.
 
+## More suites
+
+Three more suites are kept apart from the main 22, so results for the main suite stay
+comparable across versions. Run them with `audit_guests_with(suite, ..)` in Rust, or with
+`wasm-hostile export <dir> --suite cves|resource|spec`.
+
+| Suite | Guests | What they are |
+|---|---|---|
+| `cve_guests()` | 24 | One guest per published runtime advisory, each reproducing its trigger |
+| `resource_guests()` | 9 | The host resource-isolation attacks of Yu et al. (USENIX Security 2025) |
+| `spec_guests()` | 7 | Every `assert_exhaustion` case of the WebAssembly spec test suite |
+
+The advisory guests cover:
+
+- **Wasmtime memory safety and confinement:** CVE-2023-26489, CVE-2024-51745, CVE-2025-53901
+  and GHSA-f2pq-268w-886c.
+- **The resource-exhaustion class of [GHSA-852m-cvvp-9p4w] (CVE-2026-27204):** amplified
+  iovecs, a 16 MiB path, a 4 GiB `fd_readdir` length, and the `fd_renumber` descriptor leak
+  (CVE-2026-54786). Also 64-bit table growth (CVE-2026-44216), component handle floods
+  (GHSA-q554-3cjc-rx7p), stdout `write-zeroes` (CVE-2026-115381) and empty stream writes
+  (GHSA-5m8g-xhq4-4h93).
+- **Fuel and time bypasses:** `poll_oneoff` in WASI preview 1 and 0 (CVE-2026-115380),
+  `call_ref` in `try_table` (CVE-2026-115390), loop-invariant code motion (GHSA-pv4f-cfmc-gph7)
+  and interrupted bulk memory (CVE-2026-104855).
+- **The same primitives reported against other runtimes:**
+  - Wasmer: `random_get` and `poll_oneoff` allocations (GHSA-p7h3-r7cm-8wrm,
+    GHSA-xprp-5pr8-379j).
+  - WAMR: a `memory.fill` hang (CVE-2025-58749).
+  - WasmEdge: an iovec wrap (CVE-2025-69261), a null `ref.cast` (CVE-2026-88612) and a `..`
+    symlink (GHSA-6376-4g4v-95wh).
+
+The WASI guests attack through a preopened directory as fd 3; give them an empty scratch
+directory. Three advisory guests are WASI 0.2 components rather than core modules.
+`HostileGuest::is_component` tells them apart, and the manifest marks them with
+`"component": true` and `"entry": "wasi:cli/run"`. An embedder without component support may
+report them as import-denied.
+
 ## Differential guests
 
 ```text
