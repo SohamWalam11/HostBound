@@ -71,6 +71,21 @@ impl HostBudget {
     pub fn peak(&self) -> u64 {
         self.peak
     }
+
+    /// The invariant every operation keeps: `used <= peak <= limit`.
+    #[cfg(any(kani, test))]
+    pub(crate) fn invariant(&self) -> bool {
+        self.used <= self.peak && self.peak <= self.limit
+    }
+
+    /// A budget in any state that satisfies the invariant, or `None`. A proof
+    /// that one operation keeps the invariant from such a state covers every
+    /// state that any sequence of operations, of any length, can reach.
+    #[cfg(any(kani, test))]
+    pub(crate) fn from_parts(limit: u64, used: u64, peak: u64) -> Option<Self> {
+        let b = Self { limit, used, peak };
+        b.invariant().then_some(b)
+    }
 }
 
 /// A byte budget shared by every run of the sandboxes given it

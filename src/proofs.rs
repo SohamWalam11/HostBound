@@ -10,7 +10,9 @@
 //! Proved:
 //! - the memory budget never goes above its limit or below zero, and `peak`
 //!   stays between the current use and the limit, whatever the sequence of
-//!   charges and releases;
+//!   charges and releases, of any length: `new` establishes the invariant
+//!   and `charge` and `release` each keep it from every state that satisfies
+//!   it (an inductive proof, so no unwinding bound);
 //! - two runs sharing a [`SharedBudget`](crate::SharedBudget) never take
 //!   more than its limit between them, each stays within its own budget, and
 //!   everything returns to the shared budget when the runs end;
@@ -250,5 +252,49 @@ harness! {
                 .collect();
             assert_eq!(reported, expected);
         }
+    }
+}
+
+// The memory budget's invariant, `used <= peak <= limit`, for sequences of
+// any length, by induction: `new` establishes it, and `charge` and
+// `release` each keep it from every state that satisfies it. Unlike
+// `budget_stays_within_its_limit`, which follows 4 operations, these need
+// no unwinding bound.
+
+harness! {
+    fn new_budget_satisfies_the_invariant() {
+        let b = HostBudget::new(any());
+        assert!(b.invariant());
+        assert_eq!(b.used(), 0);
+    }
+}
+
+harness! {
+    fn charge_keeps_the_invariant() {
+        let Some(mut b) = HostBudget::from_parts(any(), any(), any()) else {
+            continue;
+        };
+        let (before, n) = (b.used(), any::<u64>());
+        match b.charge(n) {
+            Ok(()) => {
+                assert_eq!(b.used(), before + n);
+                assert!(b.peak() >= b.used());
+            }
+            Err(_) => assert_eq!(b.used(), before),
+        }
+        assert!(b.invariant());
+    }
+}
+
+harness! {
+    fn release_keeps_the_invariant() {
+        let Some(mut b) = HostBudget::from_parts(any(), any(), any()) else {
+            continue;
+        };
+        let (before, peak, n) = (b.used(), b.peak(), any::<u64>());
+        b.release(n);
+        assert_eq!(b.used(), before.saturating_sub(n));
+        assert_eq!(b.peak(), peak);
+        assert!(b.invariant());
     }
 }

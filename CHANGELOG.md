@@ -35,6 +35,11 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   over the timeout, RSS above the runtime's baseline over the memory limit,
   and bytes left over the disk limit; worst and median per runtime in
   `SCOREBOARD.md`.
+- Kani proves the memory budget's invariant (`used <= peak <= limit`) for
+  sequences of any length, by induction: `new` establishes it and `charge`
+  and `release` keep it from every state that satisfies it. The earlier
+  proof followed 4 operations. The Kani workflow also runs when
+  `Cargo.lock` changes.
 - `hostile::cve_guests` grows from 3 to 24 guests. The new 21 reproduce the
   triggers of published resource-exhaustion, fuel-bypass and confinement
   advisories: the CVE-2026-27204 class and its follow-ups in Wasmtime, and

@@ -1,11 +1,13 @@
 name: Kani
 
 # Model-checks the harnesses in src/proofs.rs and cli/src/mcp.rs: the memory
-# budget stays within its limit, runs sharing a SharedBudget never hold more
+# budget stays within its limit (for sequences of any length, by induction), runs sharing a SharedBudget never hold more
 # than its limit together, growth past a declared maximum is refused
 # uncharged, `Policy::validate` reports exactly the bad numeric fields, and an
 # MCP request never raises a ceiling limit. The same harnesses run as
 # randomized tests in the normal test suite.
+#
+# Runs again when Cargo.lock changes, so a dependency bump is re-proved.
 #
 # One job per harness, each with its own timeout, so a slow proof is reported
 # as slow instead of hiding the results of the others.
@@ -15,6 +17,7 @@ on:
     paths:
       - "src/proofs.rs"
       - "src/budget.rs"
+      - "Cargo.lock"
       - "src/policy.rs"
       - "cli/src/mcp.rs"
       - ".github/workflows/kani.yml"
@@ -34,6 +37,9 @@ jobs:
       matrix:
         include:
           - { package: hostbound, harness: "proofs::budget_stays_within_its_limit" }
+          - { package: hostbound, harness: "proofs::new_budget_satisfies_the_invariant" }
+          - { package: hostbound, harness: "proofs::charge_keeps_the_invariant" }
+          - { package: hostbound, harness: "proofs::release_keeps_the_invariant" }
           - { package: hostbound, harness: "proofs::shared_budget_bounds_runs_together" }
           - { package: hostbound, harness: "proofs::growth_past_the_declared_maximum_is_refused_uncharged" }
           - { package: hostbound, harness: "proofs::validate_reports_exactly_the_bad_numeric_fields" }
