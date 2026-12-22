@@ -51,6 +51,10 @@ wat = "1"
 wasm-smith = "0.263"
 wasmtime-wasi = { version = "51", default-features = false, features = ["p1"] }
 
+[[example]]
+name = "fuel_oracle"
+required-features = ["winch"]
+
 [[bench]]
 name = "overhead"
 harness = false
