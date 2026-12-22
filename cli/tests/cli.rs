@@ -262,6 +262,7 @@ fn record_and_replay_repeat_a_run_exactly() {
     // A tampered result is reported as a divergence.
     let text = std::fs::read_to_string(&trace).unwrap();
     let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["engine"].as_str().map(str::len), Some(16), "{v}");
     v["result"]["fuel_consumed"] = serde_json::json!(1);
     std::fs::write(&trace, v.to_string()).unwrap();
     let diverged = hostbound()
@@ -273,6 +274,19 @@ fn record_and_replay_repeat_a_run_exactly() {
         .unwrap();
     assert_eq!(diverged.status.code(), Some(1), "{diverged:?}");
     assert!(String::from_utf8_lossy(&diverged.stderr).contains("fuel"));
+
+    // A recording from another engine is named as the likely cause.
+    v["engine"] = serde_json::json!("0000000000000000");
+    std::fs::write(&trace, v.to_string()).unwrap();
+    let other_engine = hostbound()
+        .arg("replay")
+        .arg(&trace)
+        .arg(&m)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&other_engine.stderr);
+    assert!(err.contains("the engine changed"), "{err}");
 }
 
 #[test]

@@ -47,10 +47,15 @@ const CONTEXT: &[u8] = b"hostbound-receipt-v1\n";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ReceiptPayload {
-    /// Receipt format version (1).
+    /// Receipt format version: 2, or 1 for receipts without `engine`.
     pub format: u32,
     /// The `hostbound` version that ran the guest.
     pub hostbound: String,
+    /// The engine fingerprint ([`crate::engine_fingerprint`]): Wasmtime
+    /// version, compiler settings and target. Empty in format 1 receipts,
+    /// and then left out of the signed bytes, so those still verify.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub engine: String,
     /// Digest of the module or component bytes.
     pub module_sha256: String,
     /// Digest of the policy, serialized as JSON.
@@ -172,9 +177,12 @@ impl ReceiptSigner {
             Outcome::Violation(v) => ("stopped", None, v.to_string()),
             Outcome::Trap(t) => ("trapped", None, t.clone()),
         };
+        let engine = crate::engine_fingerprint(policy)
+            .map_err(|e| ReceiptError::Malformed(format!("engine: {e}")))?;
         let payload = ReceiptPayload {
-            format: 1,
+            format: 2,
             hostbound: env!("CARGO_PKG_VERSION").to_owned(),
+            engine,
             module_sha256: sha256(module),
             policy_sha256: sha256(&policy_json),
             stdin_sha256: sha256(stdin),
@@ -339,6 +347,39 @@ mod tests {
         let back = ReceiptSigner::from_secret_hex(&s.secret_hex()).unwrap();
         assert_eq!(back.public_key_hex(), s.public_key_hex());
         assert!(ReceiptSigner::from_secret_hex("zz").is_err());
+    }
+
+    #[test]
+    fn records_the_engine() {
+        let (_, _, r) = receipt();
+        assert_eq!(r.payload.format, 2);
+        assert_eq!(
+            r.payload.engine,
+            crate::engine_fingerprint(&Policy::default()).unwrap()
+        );
+        assert_eq!(r.payload.engine.len(), 16);
+        // Changing the engine field breaks the signature.
+        let mut forged = r.clone();
+        forged.payload.engine = "0".repeat(16);
+        assert_eq!(forged.verify(), Err(ReceiptError::BadSignature));
+    }
+
+    #[test]
+    fn format_1_receipts_still_verify() {
+        // A format 1 receipt has no `engine`; it was signed without one.
+        let (signer, _, r) = receipt();
+        let mut payload = r.payload.clone();
+        payload.format = 1;
+        payload.engine.clear();
+        let signature = signer.key.sign(&signed_bytes(&payload).unwrap());
+        let old = Receipt {
+            payload,
+            public_key: signer.public_key_hex(),
+            signature: hex(&signature.to_bytes()),
+        };
+        let json = old.to_json().unwrap();
+        assert!(!json.contains("\"engine\""));
+        Receipt::from_json(&json).unwrap().verify().unwrap();
     }
 
     #[test]

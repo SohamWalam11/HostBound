@@ -23,6 +23,10 @@ const MAX_DIGEST_BYTES: u64 = 256 * 1024 * 1024;
 pub struct Trace {
     pub format: u32,
     pub hostbound: String,
+    /// `hostbound::engine_fingerprint` of the policy. Missing in traces
+    /// recorded before it was added.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub engine: String,
     pub module_sha256: String,
     pub entry: String,
     pub policy: Policy,
@@ -171,7 +175,7 @@ pub fn record(
     stdin: &[u8],
     report: &RunReport<()>,
 ) -> Result<(), String> {
-    let trace = Trace::of(module, policy, entry, stdin, report);
+    let trace = Trace::of(module, policy, entry, stdin, report)?;
     let text = serde_json::to_string_pretty(&trace).map_err(|e| e.to_string())?;
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -184,17 +188,18 @@ impl Trace {
         entry: &str,
         stdin: &[u8],
         report: &RunReport<()>,
-    ) -> Self {
-        Trace {
+    ) -> Result<Self, String> {
+        Ok(Trace {
             format: 1,
             hostbound: env!("CARGO_PKG_VERSION").to_owned(),
+            engine: hostbound::engine_fingerprint(policy).map_err(|e| e.to_string())?,
             module_sha256: sha256(module),
             entry: entry.to_owned(),
             policy: policy.clone(),
             stdin_base64: base64::engine::general_purpose::STANDARD.encode(stdin),
             preopens: preopen_digests(policy),
             result: TraceResult::of(report),
-        }
+        })
     }
 }
 

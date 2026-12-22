@@ -58,3 +58,40 @@ fn hostile_suite_still_contained_in_deterministic_mode() {
     let report = hostbound::hostile::audit(&sandbox, || ());
     assert!(report.passed(), "{report}");
 }
+
+#[test]
+fn deterministic_mode_changes_the_engine() {
+    let plain = Policy::default();
+    let det = Policy {
+        deterministic_seed: Some(1),
+        ..Policy::default()
+    };
+    let a = hostbound::engine_fingerprint(&plain).unwrap();
+    assert_eq!(a, hostbound::engine_fingerprint(&plain).unwrap());
+    assert_ne!(a, hostbound::engine_fingerprint(&det).unwrap());
+}
+
+/// A NaN's bits differ between CPUs unless Wasmtime canonicalizes them,
+/// which deterministic mode turns on.
+#[test]
+fn deterministic_mode_canonicalizes_nans() {
+    let wat = r#"(module
+      (func (export "nan") (param f32) (result i32)
+        (i32.reinterpret_f32 (f32.div (local.get 0) (local.get 0)))))"#;
+    let policy = Policy {
+        deterministic_seed: Some(1),
+        ..Policy::default()
+    };
+    use hostbound::wasmtime::{Instance, Module, Store};
+    let sandbox: Sandbox = Sandbox::new(policy).unwrap();
+    let engine = sandbox.engine();
+    let module = Module::new(engine, wat).unwrap();
+    let mut store = Store::new(engine, ());
+    store.set_fuel(1_000_000).unwrap();
+    let f = Instance::new(&mut store, &module, &[])
+        .unwrap()
+        .get_typed_func::<f32, i32>(&mut store, "nan")
+        .unwrap();
+    let bits = f.call(&mut store, 0.0).unwrap();
+    assert_eq!(bits as u32, 0x7fc0_0000, "{bits:#x}");
+}

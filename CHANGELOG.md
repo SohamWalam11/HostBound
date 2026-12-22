@@ -16,6 +16,19 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 - `HostileGuest::is_component`, and a `component` field in the
   `wasm-hostile export` manifest. `hostile::audit_guests` runs component
   guests through `Sandbox::compile_component`.
+- `engine_fingerprint(policy)`: 16 hex digits that change with the Wasmtime
+  version, the compiler and its settings, and the target. Receipts (now
+  format 2) and recorded traces store it. `hostbound replay` names an engine
+  change as the likely cause when a replay differs. Format 1 receipts still
+  verify.
+
+### Changed
+
+- `deterministic_seed` now also turns on the settings in Wasmtime's
+  determinism guide: NaN canonicalization, deterministic relaxed SIMD, and
+  no copy-on-write memory initialization (which made instantiation use
+  different fuel on different hosts). Fuel and floating-point results of a
+  deterministic run are then the same on every CPU.
 
 ## [0.1.6]
 

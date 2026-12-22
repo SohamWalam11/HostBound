@@ -866,6 +866,8 @@ pub(crate) struct CodeSpec {
     pub(crate) epoch: bool,
     /// Winch instead of Cranelift ([`Compiler::Winch`]).
     pub(crate) winch: bool,
+    /// Wasmtime's determinism settings ([`Policy::deterministic_seed`]).
+    pub(crate) deterministic: bool,
 }
 
 impl CodeSpec {
@@ -874,11 +876,13 @@ impl CodeSpec {
             stack: policy.max_wasm_stack_bytes,
             epoch: policy.cpu_limit == CpuLimit::Epoch,
             winch: policy.compiler == Compiler::Winch,
+            deterministic: policy.deterministic_seed.is_some(),
         }
     }
 
-    /// `<stack>[,epoch][,winch]`. A bare number is the default spec, which
-    /// is also what workers built before these options understood.
+    /// `<stack>[,epoch][,winch][,deterministic]`. A bare number is the
+    /// default spec, which is also what workers built before these options
+    /// understood.
     pub(crate) fn to_env(self) -> String {
         let mut s = self.stack.to_string();
         if self.epoch {
@@ -886,6 +890,9 @@ impl CodeSpec {
         }
         if self.winch {
             s.push_str(",winch");
+        }
+        if self.deterministic {
+            s.push_str(",deterministic");
         }
         s
     }
@@ -896,11 +903,13 @@ impl CodeSpec {
             stack: parts.next()?.parse().ok()?,
             epoch: false,
             winch: false,
+            deterministic: false,
         };
         for p in parts {
             match p {
                 "epoch" => spec.epoch = true,
                 "winch" => spec.winch = true,
+                "deterministic" => spec.deterministic = true,
                 _ => return None,
             }
         }
@@ -915,6 +924,31 @@ pub(crate) fn engine_for(spec: CodeSpec, cache: bool) -> Result<Engine, Error> {
     Engine::new(&config_for(spec, cache)?).map_err(setup)
 }
 
+/// Identifies the code a policy's guests run as: 16 hex digits that change
+/// with the Wasmtime version, the compiler and its settings (including the
+/// determinism settings of [`Policy::deterministic_seed`]) and the target.
+/// Receipts and recorded traces store it, so a different result can be
+/// traced to a different engine.
+pub fn engine_fingerprint(policy: &Policy) -> Result<String, Error> {
+    use std::hash::{Hash, Hasher};
+    /// FNV-1a: unlike `DefaultHasher`, the same on every Rust version.
+    struct Fnv(u64);
+    impl Hasher for Fnv {
+        fn write(&mut self, bytes: &[u8]) {
+            for b in bytes {
+                self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        fn finish(&self) -> u64 {
+            self.0
+        }
+    }
+    let engine = engine_for(CodeSpec::of(policy), false)?;
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    engine.precompile_compatibility_hash().hash(&mut h);
+    Ok(format!("{:016x}", h.finish()))
+}
+
 /// The configuration behind [`engine_for`]. The allocation strategy may be
 /// changed on top of it: compiled artifacts do not depend on it.
 fn config_for(spec: CodeSpec, cache: bool) -> Result<Config, Error> {
@@ -924,6 +958,18 @@ fn config_for(spec: CodeSpec, cache: bool) -> Result<Config, Error> {
         .epoch_interruption(spec.epoch)
         .max_wasm_stack(spec.stack)
         .async_stack_size(spec.stack + HOST_STACK_HEADROOM);
+    if spec.deterministic {
+        // The settings Wasmtime's determinism guide asks for: NaN bit
+        // patterns and relaxed SIMD results the same on every CPU, and
+        // copy-on-write memory initialization off, which otherwise makes
+        // instantiation use different fuel on different hosts. Clocks and
+        // randomness come from the seed; memory growth is decided by the
+        // budget's limiter, not by the host.
+        config
+            .cranelift_nan_canonicalization(true)
+            .relaxed_simd_deterministic(true)
+            .memory_init_cow(false);
+    }
     if spec.winch {
         #[cfg(feature = "winch")]
         config.strategy(wasmtime::Strategy::Winch);
