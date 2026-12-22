@@ -8,6 +8,13 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ### Added
 
+- `Policy::host_call_fuel`: fuel charged for each host call, and again for
+  each `poll_oneoff` subscription, so fuel bounds time spent in host calls
+  too. Off by default. Fuel alone let a loop of `path_filestat_get` calls
+  spend ~500,000x more time per unit of fuel than guest code;
+  `examples/host_call_fuel.rs` measures it. `fuel_consumed` includes the
+  charges. Rejected with `cpu_limit = "epoch"`.
+
 - `examples/fuel_oracle.rs`, a differential fuel oracle run in CI: it
   generates loop guests around loop-invariant work, runs each to the same
   fuel under Cranelift and Winch, and fails when the outcome or fuel

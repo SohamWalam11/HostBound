@@ -217,7 +217,8 @@ Scoreboard workflow repeats this run on Linux.
    held when it ends. `run_isolated` reserves its whole budget up front.
 3. **A timeout that also stops blocked WASI calls.** Fuel only interrupts
    guest code. `hostbound` runs WASI asynchronously and drops a
-   waiting host call when the deadline passes.
+   waiting host call when the deadline passes. The timeout is mandatory:
+   a policy without one is refused.
 4. **Import checks before instantiation.** Every import must be granted by
    the policy *and* provided. All denials are reported with reasons, and no
    guest code (not even a start function) runs for a rejected module.
@@ -733,6 +734,35 @@ startup 11%.
 
 Fuel is the largest cost on tight loops. It buys a deterministic CPU bound.
 The per-run cost matters only above tens of thousands of runs per second.
+
+### Fuel and host calls: `Policy::host_call_fuel`
+
+Fuel counts guest instructions. A host call costs the guest only the few
+instructions that make it, so time inside host calls is bounded by the
+timeout, not by fuel. `examples/host_call_fuel.rs` runs each kind of work to
+20M fuel and measures the time per unit of fuel (release build, Windows 11),
+as a multiple of an arithmetic loop's 0.33 ns:
+
+| Loop body | `host_call_fuel = 0` | `host_call_fuel = 3000` |
+|---|---|---|
+| `memory.fill` / `memory.copy`, 64 KiB | below 1 (charged per byte) | below 1 |
+| `clock_time_get` | 244 | below 1 |
+| `random_get`, 16 bytes | 426 | 3 |
+| `fd_write`, 1 byte | 946 | 1 |
+| `poll_oneoff`, 128 subscriptions | 144,513 | 1 |
+| `path_filestat_get` | 412,233 | 779 |
+
+At the default 500M fuel, a loop of `path_filestat_get` calls would be
+allowed about 19 hours of host time if the 5 s timeout did not stop it. The
+timeout contains the guest either way. If you use fuel as a CPU or billing
+measure, set `host_call_fuel`. It charges that much fuel for each host call
+(WASI or your own, core module or component), and that much again for each
+`poll_oneoff` subscription. About 3,000 per microsecond a call may take
+keeps a call as cheap per unit of fuel as guest code. Filesystem metadata
+calls on Windows take far longer (0.7 ms each above) and need more. It is
+off by default,
+so existing fuel numbers and receipts do not change, and it needs
+`cpu_limit = "fuel"`.
 A fresh compile worker costs 5–13 ms per module; a reused one costs about
 as much as compiling in process.
 

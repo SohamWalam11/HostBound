@@ -139,6 +139,7 @@ pub(crate) fn write_policy(w: &mut Writer, p: &Policy) -> Result<(), String> {
         cpu_limit,
         compiler,
         instance_pool,
+        host_call_fuel,
     } = p;
     w.u64(*fuel)
         .u64(*timeout_ms)
@@ -161,7 +162,8 @@ pub(crate) fn write_policy(w: &mut Writer, p: &Policy) -> Result<(), String> {
         .bool(*compile_cache)
         .bool(*cpu_limit == CpuLimit::Epoch)
         .bool(*compiler == Compiler::Winch)
-        .u64(u64::from(*instance_pool));
+        .u64(u64::from(*instance_pool))
+        .u64(*host_call_fuel);
     let Some(wasi) = wasi else {
         w.bool(false);
         return Ok(());
@@ -247,6 +249,7 @@ pub(crate) fn read_policy(r: &mut Reader<'_>) -> Result<Policy, String> {
         Compiler::Cranelift
     };
     let instance_pool = u32::try_from(r.u64()?).map_err(|e| e.to_string())?;
+    let host_call_fuel = r.u64()?;
     let wasi = if r.bool()? {
         let args = (0..r.usize()?).map(|_| r.str()).collect::<Result<_, _>>()?;
         let env = (0..r.usize()?)
@@ -306,6 +309,7 @@ pub(crate) fn read_policy(r: &mut Reader<'_>) -> Result<Policy, String> {
         cpu_limit,
         compiler,
         instance_pool,
+        host_call_fuel,
     })
 }
 
@@ -354,6 +358,7 @@ mod tests {
         p.cpu_limit = CpuLimit::Epoch;
         p.compiler = Compiler::Winch;
         p.instance_pool = 3;
+        p.host_call_fuel = 7;
         let w = p.enable_wasi();
         w.args = vec!["a".into(), "b c".into()];
         w.env = vec![("K".into(), "V".into())];

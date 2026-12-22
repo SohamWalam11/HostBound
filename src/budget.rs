@@ -175,6 +175,11 @@ pub(crate) struct Limiter {
     pending: u64,
     /// The first violation seen, kept because Wasmtime may wrap the error.
     pub(crate) violation: Option<Violation>,
+    /// Fuel charged for host calls ([`Policy::host_call_fuel`]), counted
+    /// apart from the store's fuel, which a call hook cannot change.
+    ///
+    /// [`Policy::host_call_fuel`]: crate::Policy::host_call_fuel
+    pub(crate) host_fuel: u64,
 }
 
 /// Approximate host bytes per table element (one pointer), matching
@@ -198,6 +203,7 @@ impl Limiter {
             shared: None,
             pending: 0,
             violation: None,
+            host_fuel: 0,
         }
     }
 
