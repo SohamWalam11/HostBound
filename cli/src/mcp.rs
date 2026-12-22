@@ -40,6 +40,9 @@ const WORKER_COMPILES: u32 = 256;
 /// without bound.
 const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
+/// The statement kind of the signed tool list.
+const TOOLS_STATEMENT: &str = "mcp-tools";
+
 pub struct Server {
     ceiling: Policy,
     worker: CompileWorker,
@@ -106,7 +109,7 @@ impl Server {
         let result = match method {
             "initialize" => Ok(initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/list" => Ok(self.tools_list()),
             "tools/call" => self.call(&params),
             _ => Err((-32601, format!("method not found: {method}"))),
         };
@@ -114,6 +117,26 @@ impl Server {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err((code, message)) => error(id, code, &message),
         })
+    }
+
+    /// The tool list. With a signing key it carries an Ed25519 signature
+    /// over the compact JSON of `tools` (object keys sorted), so a client
+    /// holding the server's public key can tell if a proxy or another
+    /// server altered the descriptions the model reads.
+    fn tools_list(&self) -> Value {
+        let tools = tools();
+        let mut list = json!({ "tools": tools });
+        if let Some(signer) = &self.signer {
+            let bytes = serde_json::to_vec(&list["tools"]).unwrap_or_default();
+            list["_meta"] = json!({
+                "hostbound/tools_signature": {
+                    "kind": TOOLS_STATEMENT,
+                    "public_key": signer.public_key_hex(),
+                    "signature": signer.sign_statement(TOOLS_STATEMENT, &bytes),
+                }
+            });
+        }
+        list
     }
 
     fn call(&self, params: &Value) -> Result<Value, (i64, String)> {
@@ -132,6 +155,19 @@ impl Server {
 
     fn run_wasm(&self, args: &Value) -> Result<Value, String> {
         let bytes = module_bytes(args)?;
+        let digest = sha256(&bytes);
+        // The module must be the one the caller inspected: a module swapped
+        // between `inspect_wasm` and `run_wasm` is refused.
+        if let Some(expected) = args.get("expect_sha256") {
+            let expected = expected
+                .as_str()
+                .ok_or("`expect_sha256` must be a hex string")?;
+            if !expected.trim().eq_ignore_ascii_case(&digest) {
+                return Err(format!(
+                    "the module's SHA-256 is {digest}, not the expected {expected}"
+                ));
+            }
+        }
         let stdin = args
             .get("stdin")
             .and_then(Value::as_str)
@@ -156,7 +192,8 @@ impl Server {
             sandbox.run(&m, entry, &stdin, ())
         }
         .map_err(|e| e.to_string())?;
-        let mut result = run_result(&report, &sha256(&bytes));
+        let mut result = run_result(&report, &digest);
+        result["structuredContent"]["provenance"]["inputs"] = inputs(&policy);
         let extra = &mut result["structuredContent"];
         if policy.deterministic_seed.is_some() {
             let trace = crate::trace::Trace::of(&bytes, &policy, entry, &stdin, &report)?;
@@ -290,6 +327,7 @@ fn tools() -> Value {
             "fuel": { "type": "integer", "minimum": 0, "description": "Fuel limit, at most the server's." },
             "timeout_ms": { "type": "integer", "minimum": 1, "description": "Wall-clock limit, at most the server's." },
             "memory_mib": { "type": "integer", "minimum": 0, "description": "Memory budget in MiB, at most the server's." },
+            "expect_sha256": { "type": "string", "description": "SHA-256 of the module, as `inspect_wasm` returned it. The call is refused if the module differs." },
             "seed": { "type": "integer", "minimum": 0, "description": "Run deterministically: clocks and randomness come from the seed. The result then includes a `trace` that `hostbound replay` repeats exactly." },
             "grants": {
                 "type": "object",
@@ -350,6 +388,27 @@ fn u64_arg(args: &Value, key: &str) -> Result<Option<u64>, String> {
     }
 }
 
+/// What outside data the guest could read besides stdin: each preopened
+/// directory and network grant of the run's policy. Its output may carry
+/// any of it, so an agent that tracks taint should treat these as sources.
+fn inputs(policy: &Policy) -> Value {
+    let Some(w) = &policy.wasi else {
+        return json!([]);
+    };
+    let dirs = w.preopens.iter().map(|p| {
+        json!({
+            "kind": "directory",
+            "guest_path": p.guest_path,
+            "writable": !p.read_only,
+        })
+    });
+    let net = w
+        .network
+        .iter()
+        .map(|n| json!({ "kind": "network", "grant": n }));
+    Value::Array(dirs.chain(net).collect())
+}
+
 fn run_result(r: &RunReport<()>, module_sha256: &str) -> Value {
     let (status, exit_code, detail) = match &r.outcome {
         Outcome::Exited(c) => ("exited", Some(*c), format!("exited with code {c}")),
@@ -401,6 +460,7 @@ fn run_result(r: &RunReport<()>, module_sha256: &str) -> Value {
 
 fn inspect_wasm(args: &Value) -> Result<Value, String> {
     let bytes = module_bytes(args)?;
+    let digest = sha256(&bytes);
     let caps = infer::capabilities(&bytes).map_err(|e| e.to_string())?;
     let policy = toml::to_string_pretty(&caps.policy()).map_err(|e| e.to_string())?;
     let imports: Vec<Value> = caps
@@ -426,12 +486,16 @@ fn inspect_wasm(args: &Value) -> Result<Value, String> {
     for n in &notes {
         text.push_str(&format!("note: {n}\n"));
     }
+    text.push_str(&format!(
+        "module sha256: {digest} (pass it to run_wasm as `expect_sha256`)\n"
+    ));
     text.push_str("\nleast-privilege policy:\n");
     text.push_str(&policy);
     Ok(json!({
         "content": [{ "type": "text", "text": text }],
         "structuredContent": {
             "component": caps.component,
+            "module_sha256": digest,
             "capabilities": classes,
             "imports": imports,
             "notes": notes,

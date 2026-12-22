@@ -40,6 +40,15 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   and `release` keep it from every state that satisfies it. The earlier
   proof followed 4 operations. The Kani workflow also runs when
   `Cargo.lock` changes.
+- MCP server: `inspect_wasm` returns the module's `module_sha256`, and
+  `run_wasm` takes `expect_sha256` and refuses a different module, so a
+  module cannot be swapped between inspection and run. With `--key`,
+  `tools/list` carries an Ed25519 signature over the tool definitions
+  (`_meta["hostbound/tools_signature"]`), so a client can detect altered
+  descriptions. Run results list the outside data the guest could read
+  (`provenance.inputs`: directories and network grants).
+- `ReceiptSigner::sign_statement` and `receipt::verify_statement`: signed
+  statements bound to a kind, never valid as receipts.
 - `hostile::cve_guests` grows from 3 to 24 guests. The new 21 reproduce the
   triggers of published resource-exhaustion, fuel-bypass and confinement
   advisories: the CVE-2026-27204 class and its follow-ups in Wasmtime, and
