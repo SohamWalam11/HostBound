@@ -46,6 +46,10 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   the fuel yields that let the timeout fire. A 200 ms run of the
   `stdout-flood` guest stopped after 1.6 s on Windows. Host calls made after
   the deadline now end the run with `Violation::Timeout`.
+- `hostile::audit` and `hostile::audit_guests` no longer count compile time
+  against a guest's time bound (the policy timeout plus one second). On slow
+  CI runners, compiling took more than the spare second and failed guests
+  that stopped on time. Guests are compiled first; the bound covers the run.
 
 ## [0.1.6]
 

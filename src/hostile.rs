@@ -6,10 +6,12 @@
 
 pub use wasm_hostile::*;
 
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::time::Duration;
 
+use crate::component::GuestComponent;
 use crate::error::{Error, ViolationKind};
-use crate::sandbox::{Outcome, RunReport, Sandbox};
+use crate::sandbox::{GuestModule, Outcome, RunReport, Sandbox};
 
 /// Runs the suite through `sandbox`, calling `data` for each run's state.
 ///
@@ -22,26 +24,51 @@ pub fn audit<T: Send + 'static>(sandbox: &Sandbox<T>, data: impl FnMut() -> T) -
 /// [`resource_guests`]. Give the policy a preopened directory (a scratch
 /// one) for those two: their WASI guests attack through fd 3.
 ///
-/// The time allowed per guest is the policy timeout plus one second.
+/// Each guest is compiled first, untimed, and its run is allowed the policy
+/// timeout plus one second. Timing both against one bound failed fast guests
+/// on slow CI runners, where compiling took more than the second left after
+/// the timeout. Bound compile time with the policy's own compile limits.
 pub fn audit_guests<T: Send + 'static>(
     sandbox: &Sandbox<T>,
     suite: &[HostileGuest],
     mut data: impl FnMut() -> T,
 ) -> AuditReport {
     let max_wall = Duration::from_millis(sandbox.policy().timeout_ms) + Duration::from_secs(1);
+    let mut compiled: Vec<_> = suite
+        .iter()
+        .map(|g| Some(catch_unwind(AssertUnwindSafe(|| compile(sandbox, g)))))
+        .collect();
     audit_guests_with(suite, max_wall, |g| {
-        let bytes = g.bytes();
-        let result = if g.is_component() {
-            sandbox
-                .compile_component(&bytes)
-                .and_then(|c| sandbox.run_component(&c, b"", data()))
-        } else {
-            sandbox
-                .compile(&bytes)
-                .and_then(|m| sandbox.run(&m, "_start", b"", data()))
+        let Some(c) = suite
+            .iter()
+            .position(|s| std::ptr::eq(s, g))
+            .and_then(|i| compiled[i].take())
+        else {
+            return Observed::Other("guest not in the suite".to_owned());
+        };
+        let result = match c {
+            // A compile panic is reported by the audit like a run panic.
+            Err(panic) => resume_unwind(panic),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(Compiled::Module(m))) => sandbox.run(&m, "_start", b"", data()),
+            Ok(Ok(Compiled::Component(c))) => sandbox.run_component(&c, b"", data()),
         };
         observe(&result)
     })
+}
+
+enum Compiled {
+    Module(GuestModule),
+    Component(GuestComponent),
+}
+
+fn compile<T: Send + 'static>(sandbox: &Sandbox<T>, g: &HostileGuest) -> Result<Compiled, Error> {
+    let bytes = g.bytes();
+    if g.is_component() {
+        sandbox.compile_component(&bytes).map(Compiled::Component)
+    } else {
+        sandbox.compile(&bytes).map(Compiled::Module)
+    }
 }
 
 /// Reads the monotonic clock this many times in [`timer_resolution`].
