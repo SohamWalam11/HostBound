@@ -13,6 +13,10 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   fuel under Cranelift and Winch, and fails when the outcome or fuel
   differs or when Cranelift takes over 3x Winch's time per unit of fuel
   (the GHSA-pv4f-cfmc-gph7 class). A new seed every CI run.
+- The 16 code-execution MCP attack classes of Felendler et al. (arXiv
+  2602.15945) mapped in `THREAT_MODEL.md`, with end-to-end tests through
+  `hostbound mcp` for path traversal, writes through a read-only grant,
+  dangerous imports, memory exhaustion and obfuscated payloads.
 - `hostile::cve_guests` grows from 3 to 24 guests. The new 21 reproduce the
   triggers of published resource-exhaustion, fuel-bypass and confinement
   advisories: the CVE-2026-27204 class and its follow-ups in Wasmtime, and

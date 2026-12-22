@@ -89,6 +89,34 @@ property.
 | Malformed binary | Wasmtime validation | Wasmtime (2) | `malformed-module` |
 | Guest trap crashing the host | Traps are values, not panics | Wasmtime (2) | `unreachable`, `out-of-bounds-load` |
 
+## Code-execution MCP attack classes
+
+Felendler et al. ("From Tool Orchestration to Code Execution: A Study of MCP
+Design Choices", arXiv 2602.15945) list 16 attack classes for MCP servers
+that run model-written code. For `hostbound mcp`:
+
+| Class | Status | How |
+|---|---|---|
+| P1.1 Context injection via tool discovery artifacts | Agent side | `run_wasm` exposes no discovery; directory names reach the model only through guest output, which is labelled untrusted |
+| P1.2 Semantic manipulation via tool metadata | Detectable | With `--key`, `tools/list` is signed (`_meta["hostbound/tools_signature"]`) |
+| P2.1 Code generation hijacking via adversarial inputs | Agent side | Hijacked code still runs under the ceiling; what it can reach is what the next rows bound |
+| P2.2 Planning manipulation via malicious tool exceptions | Partly | Errors are fixed server strings plus the guest's trap; guest stdout and stderr are labelled `untrusted-wasm-guest` |
+| P3.1 Code-flow injection via untrusted tool outputs | Agent side | Output is labelled and lists its taint sources (`provenance.inputs`) |
+| P3.2 Execution sink manipulation (shell/SQL) | By construction | A guest has no shell or SQL; it can call only the imports the policy allows |
+| P3.3 Obfuscated or delayed payload execution | By construction, tested | Wasm imports are static: `inspect_wasm` reports every capability however the payload is encoded (`ce_mcp_p3_3_*`) |
+| P4.1 Semantic poisoning of decision state | Agent side | Labelled output; signed receipts let a planner check which module produced it |
+| P4.2 Structural manipulation of response formats | By construction | The server builds the result JSON; guest bytes appear only as string values |
+| P4.3 Authorization state corruption | By construction | Nothing in guest output or a request can raise a limit or add a grant (`requests_never_exceed_the_ceiling`, Kani-proved) |
+| P5.1 Dynamic code evaluation | By construction | Wasm cannot create and run new code at run time |
+| P5.2 Dangerous system interaction | Tested | An import the policy does not allow is refused before the guest runs (`ce_mcp_p5_2_*`) |
+| P5.3 Data exfiltration | Tested | No network without a grant the server has; a read-only grant cannot be written (`ce_mcp_p5_3_*`) |
+| P5.4 Filesystem boundary violations | Tested | `..`, absolute paths and traversal out of a preopen fail; a file inside opens (`ce_mcp_p5_4_*`) |
+| P5.5 Resource exhaustion | Tested | Fuel, timeout and the memory budget stop the guest (`ce_mcp_p5_5_*`) |
+| P5.6 Isolation escape attempts | Mitigated | Compilation runs in a confined worker; `run --isolate` confines the run (Landlock and seccomp, Job Objects) |
+
+"Agent side" classes act on the model before or after a run; hostbound can
+only label and sign what it returns. The tests are in `cli/tests/cli.rs`.
+
 ## What is proved
 
 Some invariants are checked with Kani, which considers every possible
