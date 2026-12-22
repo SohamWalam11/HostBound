@@ -453,3 +453,25 @@ fn sandbox_is_shared_across_threads() {
         }
     });
 }
+
+/// A guest looping on host calls burns little fuel per call, so fuel yields
+/// alone let it run long past its deadline (a second, on Windows CI). The
+/// call hook refuses host calls after the deadline instead.
+#[test]
+fn host_call_loops_stop_at_the_deadline() {
+    let guest = hostbound::hostile::guests()
+        .iter()
+        .find(|g| g.id == "stdout-flood")
+        .unwrap();
+    let mut p = wasi();
+    p.timeout_ms = 200;
+    let sandbox: Sandbox = Sandbox::new(p).unwrap();
+    let module = sandbox.compile(&guest.bytes()).unwrap();
+    let report = sandbox.run(&module, "_start", b"", ()).unwrap();
+    assert_eq!(kind(&report.outcome), Some(ViolationKind::Timeout));
+    assert!(
+        report.elapsed < Duration::from_millis(500),
+        "stopped after {:?}",
+        report.elapsed
+    );
+}

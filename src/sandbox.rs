@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use wasmtime::component::ResourceTableError;
 use wasmtime::{
-    AsContextMut, Caller, Config, Engine, ExternType, InstanceAllocationStrategy, InstancePre,
-    IntoFunc, Linker, Module, PoolingAllocationConfig, Store, Trap,
+    AsContextMut, CallHook, Caller, Config, Engine, ExternType, InstanceAllocationStrategy,
+    InstancePre, IntoFunc, Linker, Module, PoolingAllocationConfig, Store, Trap,
 };
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
@@ -772,6 +772,17 @@ pub(crate) fn arm_store<S: 'static>(
     store.set_hostcall_fuel(policy.max_hostcall_bytes);
     let timeout = Duration::from_millis(policy.timeout_ms);
     let start = Instant::now();
+    // A guest that spends its time in host calls burns little fuel per call,
+    // so it can make thousands of them between fuel yields: a loop of
+    // `fd_write` to a full stdout ran a second past its deadline. Refusing
+    // every host call after the deadline bounds that by one call.
+    let (deadline, limit_ms) = (start + timeout, policy.timeout_ms);
+    store.call_hook(move |_, hook| {
+        if matches!(hook, CallHook::CallingHost) && Instant::now() >= deadline {
+            return Err(Violation::Timeout { limit_ms }.into());
+        }
+        Ok(())
+    });
     Ok((timeout, start))
 }
 

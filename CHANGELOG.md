@@ -39,6 +39,14 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   different fuel on different hosts). Fuel and floating-point results of a
   deterministic run are then the same on every CPU.
 
+### Fixed
+
+- A guest looping on host calls could run far past its timeout under the
+  fuel limit: each call burns little fuel, so thousands of them fit between
+  the fuel yields that let the timeout fire. A 200 ms run of the
+  `stdout-flood` guest stopped after 1.6 s on Windows. Host calls made after
+  the deadline now end the run with `Violation::Timeout`.
+
 ## [0.1.6]
 
 Faster and better-contained runs: instance pooling, an epoch CPU mode, Winch,
