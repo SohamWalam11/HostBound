@@ -448,6 +448,14 @@ fn replay(trace_path: &Path, module: &Path, no_isolate: bool) -> Result<u8, Stri
             env!("CARGO_PKG_VERSION")
         );
     }
+    let engine = hostbound::engine_fingerprint(&trace.policy).map_err(|e| e.to_string())?;
+    let engine_changed = !trace.engine.is_empty() && trace.engine != engine;
+    if engine_changed {
+        eprintln!(
+            "hostbound: note: recorded on engine {}, replaying on {engine} (another Wasmtime version, compiler setting or target)",
+            trace.engine
+        );
+    }
     for (then, now) in trace
         .preopens
         .iter()
@@ -475,6 +483,11 @@ fn replay(trace_path: &Path, module: &Path, no_isolate: bool) -> Result<u8, Stri
     } else {
         for d in &diffs {
             eprintln!("hostbound: replay differs: {d}");
+        }
+        if engine_changed {
+            eprintln!(
+                "hostbound: the engine changed since the recording, which can change fuel and floating-point results"
+            );
         }
         Ok(1)
     }

@@ -159,7 +159,7 @@ impl Server {
         let mut result = run_result(&report, &sha256(&bytes));
         let extra = &mut result["structuredContent"];
         if policy.deterministic_seed.is_some() {
-            let trace = crate::trace::Trace::of(&bytes, &policy, entry, &stdin, &report);
+            let trace = crate::trace::Trace::of(&bytes, &policy, entry, &stdin, &report)?;
             extra["trace"] = serde_json::to_value(trace).map_err(|e| e.to_string())?;
         }
         if let Some(signer) = &self.signer {
