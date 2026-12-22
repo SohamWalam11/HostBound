@@ -59,3 +59,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo bench --no-run
+
+  # Differential fuel oracle: Cranelift must not take much longer per unit
+  # of fuel than Winch (GHSA-pv4f-cfmc-gph7). A new seed every run widens
+  # coverage; a failing case is uploaded as WAT and named with its seed.
+  fuel-oracle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run --release --features winch --example fuel_oracle -- 300 ${{ github.run_id }} oracle-cases
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuel-oracle-cases
+          path: oracle-cases

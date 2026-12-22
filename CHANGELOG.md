@@ -8,6 +8,11 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ### Added
 
+- `examples/fuel_oracle.rs`, a differential fuel oracle run in CI: it
+  generates loop guests around loop-invariant work, runs each to the same
+  fuel under Cranelift and Winch, and fails when the outcome or fuel
+  differs or when Cranelift takes over 3x Winch's time per unit of fuel
+  (the GHSA-pv4f-cfmc-gph7 class). A new seed every CI run.
 - `hostile::cve_guests` grows from 3 to 24 guests. The new 21 reproduce the
   triggers of published resource-exhaustion, fuel-bypass and confinement
   advisories: the CVE-2026-27204 class and its follow-ups in Wasmtime, and
