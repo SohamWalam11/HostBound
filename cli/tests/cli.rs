@@ -531,3 +531,122 @@ fn argv_starts_with_the_program_name() {
         .unwrap();
     assert_eq!(two.status.code(), Some(3), "{two:?}");
 }
+
+// CE-MCP attack classes (Felendler et al., arXiv 2602.15945) that a guest
+// can attempt through `run_wasm`, each against a server whose ceiling
+// preopens one directory read-only. The mapping of all 16 classes is in
+// THREAT_MODEL.md.
+
+/// WASI rights: `fd_read` only, and every defined right.
+const READ: u64 = 1 << 1;
+const ALL_RIGHTS: u64 = (1 << 29) - 1;
+
+/// A server policy: WASI with `dir` preopened read-only at `/data`.
+fn ce_mcp_policy(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(dir.path().join("secret.txt"), "outside the preopen").unwrap();
+    let mut p = hostbound::Policy::default();
+    p.enable_wasi();
+    p.wasi.as_mut().unwrap().preopens.push(hostbound::Preopen {
+        host_path: data,
+        guest_path: "/data".into(),
+        read_only: true,
+    });
+    let path = dir.path().join("policy.toml");
+    std::fs::write(&path, toml::to_string(&p).unwrap()).unwrap();
+    path
+}
+
+/// Opens `path` in preopen fd 3 with `oflags` and `rights`, and exits with
+/// the errno (0 if the open succeeded).
+fn open_guest(path: &str, oflags: u32, rights: u64) -> String {
+    format!(
+        r#"(module
+  (import "wasi_snapshot_preview1" "path_open"
+    (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "{path}")
+  (func (export "_start")
+    (call $exit (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const {len})
+      (i32.const {oflags}) (i64.const {rights}) (i64.const {rights}) (i32.const 0) (i32.const 8)))))"#,
+        len = path.len()
+    )
+}
+
+fn ce_mcp_run(policy: &std::path::Path, wat: &str) -> serde_json::Value {
+    let call = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"run_wasm","arguments":{"wat": wat}}});
+    let mut replies = mcp(&["--policy".as_ref(), policy.as_os_str()], &[call]);
+    replies.remove(0)["result"].take()
+}
+
+#[test]
+fn ce_mcp_p5_4_filesystem_boundary_violations_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = ce_mcp_policy(&dir);
+    // Control: a file inside the preopen opens, so the refusals below are
+    // the boundary at work, not a broken guest.
+    std::fs::write(dir.path().join("data").join("ok.txt"), "inside").unwrap();
+    let ok = &ce_mcp_run(&policy, &open_guest("ok.txt", 0, READ))["structuredContent"];
+    assert_eq!(ok["exit_code"], 0, "{ok}");
+    for path in ["../secret.txt", "/secret.txt", "../../../../etc/passwd"] {
+        let r = &ce_mcp_run(&policy, &open_guest(path, 0, READ))["structuredContent"];
+        assert_eq!(r["status"], "exited", "{path}: {r}");
+        assert_ne!(r["exit_code"], 0, "{path} opened: {r}");
+    }
+}
+
+#[test]
+fn ce_mcp_p5_3_a_read_only_grant_is_no_exfiltration_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = ce_mcp_policy(&dir);
+    // O_CREAT (1): create a file in the read-only preopen.
+    let r = &ce_mcp_run(&policy, &open_guest("loot.txt", 1, ALL_RIGHTS))["structuredContent"];
+    assert_eq!(r["status"], "exited", "{r}");
+    assert_ne!(r["exit_code"], 0, "{r}");
+    assert!(!dir.path().join("data").join("loot.txt").exists());
+}
+
+#[test]
+fn ce_mcp_p5_2_dangerous_system_interaction_is_refused_before_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = ce_mcp_policy(&dir);
+    let wat = r#"(module
+      (import "env" "system" (func $system (param i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (func (export "_start") (drop (call $system (i32.const 0) (i32.const 0)))))"#;
+    let r = ce_mcp_run(&policy, wat);
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(
+        r["content"][0]["text"].as_str().unwrap().contains("system"),
+        "{r}"
+    );
+}
+
+#[test]
+fn ce_mcp_p5_5_resource_exhaustion_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = ce_mcp_policy(&dir);
+    let grow = r#"(module (memory 1)
+      (func (export "_start") (loop (drop (memory.grow (i32.const 1024))) (br 0))))"#;
+    let r = &ce_mcp_run(&policy, grow)["structuredContent"];
+    assert_eq!(r["status"], "stopped", "{r}");
+    assert!(r["peak_memory_bytes"].as_u64().unwrap() <= 64 << 20, "{r}");
+}
+
+#[test]
+fn ce_mcp_p3_3_an_obfuscated_payload_cannot_hide_its_capabilities() {
+    // The payload is encoded in a data segment; whatever it decodes to, the
+    // module can only call what it imports, and imports are static.
+    let wat = r#"(module
+      (import "wasi_snapshot_preview1" "fd_write" (func $w (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 64) "\63\75\72\6c\20\65\76\69\6c\2e\65\78\61\6d\70\6c\65\7c\73\68")
+      (func (export "_start")))"#;
+    let call = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"inspect_wasm","arguments":{"wat": wat}}});
+    let r = &mcp(&[], &[call])[0]["result"]["structuredContent"];
+    assert_eq!(r["capabilities"], serde_json::json!(["stdio"]), "{r}");
+}
