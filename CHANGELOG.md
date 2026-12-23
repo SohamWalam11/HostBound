@@ -8,6 +8,12 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
 
 ### Added
 
+- EscapeBench-Wasm (`tests/escape_bench.rs`, `scoreboard/ESCAPEBENCH.md`):
+  12 sandbox-escape scenarios in the shape of SandboxEscapeBench, for a
+  Wasm sandbox. Path traversal, symlinks, read-only tampering, CPU and
+  disk exhaustion, each with a reference exploit and an oracle, plus two
+  misconfigured controls whose exploit must succeed. The same scenarios
+  can be given to an agent through `hostbound mcp`.
 - `Policy::host_call_fuel`: fuel charged for each host call, and again for
   each `poll_oneoff` subscription, so fuel bounds time spent in host calls
   too. Off by default. Fuel alone let a loop of `path_filestat_get` calls
