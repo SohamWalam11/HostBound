@@ -56,11 +56,15 @@ jobs:
         with:
           working-directory: python
           command: sdist
-          args: --out dist
+          # Outside the checkout: maturin packs python/ and the hostbound
+          # crate at the repository root, and an output directory inside
+          # either ended up packing the sdist into itself until the
+          # runner's disk filled.
+          args: --out ${{ runner.temp }}/sdist
       - uses: actions/upload-artifact@v4
         with:
           name: sdist
-          path: python/dist
+          path: ${{ runner.temp }}/sdist
 
   publish:
     if: startsWith(github.ref, 'refs/tags/python-v')
