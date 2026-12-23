@@ -254,6 +254,48 @@ impl Receipt {
     }
 }
 
+/// Domain separation for [`ReceiptSigner::sign_statement`]: a statement
+/// signature is never valid as a receipt signature, or for another `kind`.
+fn statement_bytes(kind: &str, message: &[u8]) -> Vec<u8> {
+    let mut v = b"hostbound-statement-v1\n".to_vec();
+    v.extend_from_slice(kind.as_bytes());
+    v.push(b'\n');
+    v.extend_from_slice(message);
+    v
+}
+
+impl ReceiptSigner {
+    /// Signs `message` as a statement of type `kind` (for example
+    /// `"mcp-tools"`), and returns the signature, hex. The signature is
+    /// bound to `kind`, so it cannot be replayed as another kind of
+    /// statement or as a receipt.
+    pub fn sign_statement(&self, kind: &str, message: &[u8]) -> String {
+        hex(&self.key.sign(&statement_bytes(kind, message)).to_bytes())
+    }
+}
+
+/// Checks a signature made by [`ReceiptSigner::sign_statement`].
+pub fn verify_statement(
+    public_key: &str,
+    kind: &str,
+    message: &[u8],
+    signature: &str,
+) -> Result<(), ReceiptError> {
+    let key: [u8; 32] = unhex(public_key.trim())?
+        .try_into()
+        .map_err(|_| ReceiptError::Malformed("a public key is 32 bytes".into()))?;
+    let key = VerifyingKey::from_bytes(&key)
+        .map_err(|_| ReceiptError::Malformed("not an Ed25519 public key".into()))?;
+    let sig: [u8; 64] = unhex(signature.trim())?
+        .try_into()
+        .map_err(|_| ReceiptError::Malformed("a signature is 64 bytes".into()))?;
+    key.verify_strict(
+        &statement_bytes(kind, message),
+        &Signature::from_bytes(&sig),
+    )
+    .map_err(|_| ReceiptError::BadSignature)
+}
+
 /// The exact bytes signed: a context string and the payload's compact JSON.
 /// Field order is fixed by the struct and values round-trip exactly (there
 /// are no floats), so a parsed receipt re-serializes to the same bytes.
@@ -380,6 +422,22 @@ mod tests {
         let json = old.to_json().unwrap();
         assert!(!json.contains("\"engine\""));
         Receipt::from_json(&json).unwrap().verify().unwrap();
+    }
+
+    #[test]
+    fn statements_are_bound_to_their_kind() {
+        let s = ReceiptSigner::from_secret(&[9; 32]);
+        let sig = s.sign_statement("mcp-tools", b"[1,2]");
+        let pk = s.public_key_hex();
+        verify_statement(&pk, "mcp-tools", b"[1,2]", &sig).unwrap();
+        assert_eq!(
+            verify_statement(&pk, "mcp-tools", b"[1,3]", &sig),
+            Err(ReceiptError::BadSignature)
+        );
+        assert_eq!(
+            verify_statement(&pk, "other", b"[1,2]", &sig),
+            Err(ReceiptError::BadSignature)
+        );
     }
 
     #[test]
