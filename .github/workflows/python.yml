@@ -56,11 +56,14 @@ jobs:
         with:
           working-directory: python
           command: sdist
-          args: --out dist
+          # Outside python/: maturin packs that directory, and an output
+          # directory inside it ended up packing the sdist into itself
+          # until the runner's disk filled.
+          args: --out ../sdist-out
       - uses: actions/upload-artifact@v4
         with:
           name: sdist
-          path: python/dist
+          path: sdist-out
 
   publish:
     if: startsWith(github.ref, 'refs/tags/python-v')
