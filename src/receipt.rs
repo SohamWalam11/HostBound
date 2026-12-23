@@ -47,7 +47,8 @@ const CONTEXT: &[u8] = b"hostbound-receipt-v1\n";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ReceiptPayload {
-    /// Receipt format version: 2, or 1 for receipts without `engine`.
+    /// Receipt format version: 3 for receipts with `labels`, 2 without, or
+    /// 1 for receipts without `engine`.
     pub format: u32,
     /// The `hostbound` version that ran the guest.
     pub hostbound: String,
@@ -80,6 +81,10 @@ pub struct ReceiptPayload {
     pub elapsed_us: u64,
     /// When the receipt was signed, in seconds since the Unix epoch.
     pub issued_at: u64,
+    /// Taint labels of the output ([`run_labels`]): sorted, no duplicates.
+    /// Empty before format 3, and then left out of the signed bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 /// A signed [`ReceiptPayload`].
@@ -170,6 +175,20 @@ impl ReceiptSigner {
         stdin: &[u8],
         report: &RunReport<T>,
     ) -> Result<Receipt, ReceiptError> {
+        self.sign_labeled(module, policy, stdin, report, &[])
+    }
+
+    /// Like [`ReceiptSigner::sign`], also signing the output's taint labels,
+    /// as [`run_labels`] gives them.
+    pub fn sign_labeled<T>(
+        &self,
+        module: &[u8],
+        policy: &Policy,
+        stdin: &[u8],
+        report: &RunReport<T>,
+        labels: &[String],
+    ) -> Result<Receipt, ReceiptError> {
+        let labels = normalize(labels.iter().cloned());
         let policy_json =
             serde_json::to_vec(policy).map_err(|e| ReceiptError::Malformed(e.to_string()))?;
         let (outcome, exit_code, detail) = match &report.outcome {
@@ -180,7 +199,7 @@ impl ReceiptSigner {
         let engine = crate::engine_fingerprint(policy)
             .map_err(|e| ReceiptError::Malformed(format!("engine: {e}")))?;
         let payload = ReceiptPayload {
-            format: 2,
+            format: if labels.is_empty() { 2 } else { 3 },
             hostbound: env!("CARGO_PKG_VERSION").to_owned(),
             engine,
             module_sha256: sha256(module),
@@ -197,6 +216,7 @@ impl ReceiptSigner {
             issued_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
+            labels,
         };
         let signature = self.key.sign(&signed_bytes(&payload)?);
         Ok(Receipt {
@@ -303,6 +323,50 @@ fn signed_bytes(payload: &ReceiptPayload) -> Result<Vec<u8>, ReceiptError> {
     let mut v = CONTEXT.to_vec();
     serde_json::to_writer(&mut v, payload).map_err(|e| ReceiptError::Malformed(e.to_string()))?;
     Ok(v)
+}
+
+/// Most labels one run accepts from its caller.
+pub const MAX_LABELS: usize = 64;
+/// Longest label, in bytes.
+pub const MAX_LABEL_BYTES: usize = 128;
+
+/// Taint labels of a run's output: the caller's labels for what it passed
+/// in (module, arguments, stdin), plus one per source the policy lets the
+/// guest read on its own: `dir:<guest path>` for each preopened directory
+/// and `net:<grant>` for each network grant. The guest may copy any input
+/// into its output, so the output carries all of them. Sorted, no
+/// duplicates.
+///
+/// A caller that tracks taint (CaMeL, FIDES and similar planners) passes
+/// the labels of the data it hands the guest and gets back the labels of
+/// what the guest produced, signed into the receipt.
+pub fn run_labels(policy: &Policy, caller: &[String]) -> Result<Vec<String>, ReceiptError> {
+    if caller.len() > MAX_LABELS {
+        return Err(ReceiptError::Malformed(format!(
+            "{} labels, at most {MAX_LABELS}",
+            caller.len()
+        )));
+    }
+    for l in caller {
+        if l.is_empty() || l.len() > MAX_LABEL_BYTES || l.chars().any(char::is_control) {
+            return Err(ReceiptError::Malformed(format!(
+                "label {l:?}: give 1 to {MAX_LABEL_BYTES} bytes, no control characters"
+            )));
+        }
+    }
+    let mut all = caller.to_vec();
+    if let Some(w) = &policy.wasi {
+        all.extend(w.preopens.iter().map(|p| format!("dir:{}", p.guest_path)));
+        all.extend(w.network.iter().map(|n| format!("net:{n}")));
+    }
+    Ok(normalize(all.into_iter()))
+}
+
+fn normalize(labels: impl Iterator<Item = String>) -> Vec<String> {
+    let mut v: Vec<String> = labels.collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
@@ -445,6 +509,46 @@ mod tests {
         assert_eq!(
             sha256(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+    #[test]
+    fn labels_are_signed_and_unlabeled_receipts_keep_format_2() {
+        let (_, _, plain) = receipt();
+        assert_eq!(plain.payload.format, 2);
+        assert!(!plain.to_json().unwrap().contains("\"labels\""));
+
+        let wasm = wat::parse_str(r#"(module (func (export "_start")))"#).unwrap();
+        let mut policy = Policy::default();
+        policy.enable_wasi().network = vec!["tcp:example.com:443".into()];
+        let sandbox: Sandbox = Sandbox::new(Policy::default()).unwrap();
+        let report = sandbox
+            .run(&sandbox.compile(&wasm).unwrap(), "_start", b"", ())
+            .unwrap();
+        let labels = run_labels(&policy, &["web:untrusted".into(), "user".into()]).unwrap();
+        assert_eq!(labels, ["net:tcp:example.com:443", "user", "web:untrusted"]);
+        let signer = ReceiptSigner::from_secret(&[7; 32]);
+        let r = signer
+            .sign_labeled(&wasm, &policy, b"", &report, &labels)
+            .unwrap();
+        assert_eq!(r.payload.format, 3);
+        let mut back = Receipt::from_json(&r.to_json().unwrap()).unwrap();
+        back.verify().unwrap();
+        assert_eq!(back.payload.labels, labels);
+        // Dropping a label breaks the signature.
+        back.payload.labels.pop();
+        assert_eq!(back.verify(), Err(ReceiptError::BadSignature));
+    }
+
+    #[test]
+    fn bad_labels_are_refused() {
+        let p = Policy::default();
+        assert!(run_labels(&p, &[String::new()]).is_err());
+        assert!(run_labels(&p, &["a\nb".into()]).is_err());
+        assert!(run_labels(&p, &["x".repeat(MAX_LABEL_BYTES + 1)]).is_err());
+        assert!(run_labels(&p, &vec!["a".to_owned(); MAX_LABELS + 1]).is_err());
+        assert_eq!(
+            run_labels(&p, &["b".into(), "a".into(), "b".into()]).unwrap(),
+            ["a", "b"]
         );
     }
 }

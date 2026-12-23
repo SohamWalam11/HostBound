@@ -732,3 +732,83 @@ fn mcp_pins_inspected_modules_and_signs_its_tools() {
             .contains("not the expected")
     );
 }
+
+#[test]
+fn mcp_labels_taint_and_confine_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut p = hostbound::Policy::default();
+    p.enable_wasi().preopens.push(hostbound::Preopen {
+        host_path: data.clone(),
+        guest_path: "/data".into(),
+        read_only: false,
+    });
+    let policy = dir.path().join("policy.toml");
+    std::fs::write(&policy, toml::to_string(&p).unwrap()).unwrap();
+    let key = dir.path().join("mcp.key");
+    assert!(
+        hostbound()
+            .arg("keygen")
+            .arg(&key)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Creates /data/<name>: O_CREAT, every right.
+    let create = |name: &str, id: u32, labels: &[&str]| {
+        serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"run_wasm","arguments":{
+                "wat": open_guest(name, 1, ALL_RIGHTS), "labels": labels}}})
+    };
+    let flags = [
+        "--policy".as_ref(),
+        policy.as_os_str(),
+        "--key".as_ref(),
+        key.as_os_str(),
+        "--confine-label".as_ref(),
+        "web:untrusted".as_ref(),
+    ];
+    let mut replies = mcp(
+        &flags,
+        &[
+            create("trusted.txt", 1, &["user"]),
+            create("tainted.txt", 2, &["web:untrusted"]),
+        ],
+    );
+    let trusted = replies.remove(0)["result"]["structuredContent"].take();
+    let tainted = replies.remove(0)["result"]["structuredContent"].take();
+
+    // A trusted call writes; its output carries its label and the directory.
+    assert_eq!(trusted["exit_code"], 0, "{trusted}");
+    assert!(data.join("trusted.txt").exists());
+    let p = &trusted["provenance"];
+    assert_eq!(p["labels"], serde_json::json!(["dir:/data", "user"]), "{p}");
+    assert_eq!(p["confined"], false);
+
+    // A tainted call runs read-only: the create fails, nothing is written.
+    assert_eq!(tainted["status"], "exited", "{tainted}");
+    assert_ne!(tainted["exit_code"], 0, "{tainted}");
+    assert!(!data.join("tainted.txt").exists());
+    let p = &tainted["provenance"];
+    assert_eq!(
+        p["labels"],
+        serde_json::json!(["dir:/data", "web:untrusted"])
+    );
+    assert_eq!(p["confined"], true);
+
+    // The receipt signs the labels, and a consumer can refuse on them.
+    let receipt = dir.path().join("receipt.json");
+    std::fs::write(&receipt, tainted["receipt"].to_string()).unwrap();
+    let ok = hostbound().arg("verify").arg(&receipt).output().unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("labels: dir:/data, web:untrusted"));
+    let denied = hostbound()
+        .arg("verify")
+        .arg(&receipt)
+        .args(["--deny-label", "web:untrusted"])
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(1), "{denied:?}");
+}

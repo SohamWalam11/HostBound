@@ -20,6 +20,12 @@
 //! replay` repeats exactly; with `--key`, every result also carries a signed
 //! `receipt` that `hostbound verify` checks.
 //!
+//! Calls can carry taint labels for the data they pass in (`labels`). The
+//! result lists the output's labels, those plus one per directory and
+//! network grant the guest could read, and the receipt signs them. A label
+//! named with `--confine-label` makes its call run without writes or
+//! network, so data from an untrusted source cannot cause side effects.
+//!
 //! Messages are JSON-RPC 2.0, one per line, as in the MCP stdio transport.
 
 use std::io::{BufRead, Write};
@@ -30,7 +36,7 @@ use base64::Engine as _;
 use hostbound::{CompileWorker, Outcome, Policy, RunReport, Sandbox, infer};
 use serde_json::{Value, json};
 
-use hostbound::receipt::{ReceiptSigner as Signer, sha256};
+use hostbound::receipt::{ReceiptSigner as Signer, run_labels, sha256};
 
 /// Protocol versions this server speaks, newest first.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -48,6 +54,8 @@ pub struct Server {
     worker: CompileWorker,
     compile_timeout: Duration,
     signer: Option<Signer>,
+    /// Calls carrying any of these labels run without writes or network.
+    confine: Vec<String>,
 }
 
 impl Server {
@@ -56,12 +64,14 @@ impl Server {
         program: PathBuf,
         compile_timeout: Duration,
         signer: Option<Signer>,
+        confine: Vec<String>,
     ) -> Self {
         Self {
             ceiling,
             worker: CompileWorker::new(program, WORKER_COMPILES),
             compile_timeout,
             signer,
+            confine,
         }
     }
 
@@ -174,7 +184,13 @@ impl Server {
             .unwrap_or("")
             .as_bytes()
             .to_vec();
-        let policy = request_policy(&self.ceiling, args)?;
+        let mut policy = request_policy(&self.ceiling, args)?;
+        let caller = string_list(args, "labels")?;
+        let confined = caller.iter().any(|l| self.confine.contains(l));
+        if confined {
+            confine(&mut policy);
+        }
+        let labels = run_labels(&policy, &caller).map_err(|e| e.to_string())?;
         let entry = args
             .get("entry")
             .and_then(Value::as_str)
@@ -193,7 +209,10 @@ impl Server {
         }
         .map_err(|e| e.to_string())?;
         let mut result = run_result(&report, &digest);
-        result["structuredContent"]["provenance"]["inputs"] = inputs(&policy);
+        let provenance = &mut result["structuredContent"]["provenance"];
+        provenance["inputs"] = inputs(&policy);
+        provenance["labels"] = json!(labels);
+        provenance["confined"] = json!(confined);
         let extra = &mut result["structuredContent"];
         if policy.deterministic_seed.is_some() {
             let trace = crate::trace::Trace::of(&bytes, &policy, entry, &stdin, &report)?;
@@ -201,7 +220,7 @@ impl Server {
         }
         if let Some(signer) = &self.signer {
             let receipt = signer
-                .sign(&bytes, &policy, &stdin, &report)
+                .sign_labeled(&bytes, &policy, &stdin, &report, &labels)
                 .map_err(|e| e.to_string())?;
             extra["receipt"] = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
         }
@@ -328,6 +347,7 @@ fn tools() -> Value {
             "timeout_ms": { "type": "integer", "minimum": 1, "description": "Wall-clock limit, at most the server's." },
             "memory_mib": { "type": "integer", "minimum": 0, "description": "Memory budget in MiB, at most the server's." },
             "expect_sha256": { "type": "string", "description": "SHA-256 of the module, as `inspect_wasm` returned it. The call is refused if the module differs." },
+            "labels": { "type": "array", "items": { "type": "string" }, "description": "Taint labels of what this call passes in (module, args, stdin), such as `web:untrusted`. The result's `provenance.labels` lists these plus one per directory and network grant the guest could read; a receipt signs them." },
             "seed": { "type": "integer", "minimum": 0, "description": "Run deterministically: clocks and randomness come from the seed. The result then includes a `trace` that `hostbound replay` repeats exactly." },
             "grants": {
                 "type": "object",
@@ -375,6 +395,34 @@ fn module_bytes(args: &Value) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("wasm_base64: {e}")),
         (Some(_), Some(_)) => Err("pass either `wat` or `wasm_base64`, not both".into()),
         (None, None) => Err("pass the module as `wat` or `wasm_base64`".into()),
+    }
+}
+
+/// An optional array of strings.
+fn string_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("`{key}` must be an array of strings"))
+            })
+            .collect(),
+        Some(_) => Err(format!("`{key}` must be an array of strings")),
+    }
+}
+
+/// Takes away every side effect a run could have outside its output: each
+/// directory becomes read-only and the network goes. Reads stay, so the
+/// guest can still compute over what it was given.
+fn confine(policy: &mut Policy) {
+    if let Some(w) = &mut policy.wasi {
+        for p in &mut w.preopens {
+            p.read_only = true;
+        }
+        w.network.clear();
     }
 }
 
