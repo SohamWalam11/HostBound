@@ -117,6 +117,10 @@ enum Command {
         /// Also check that the receipt is for this module.
         #[arg(long, value_name = "FILE")]
         module: Option<PathBuf>,
+        /// Reject the receipt if its output carries this taint label
+        /// (repeatable).
+        #[arg(long, value_name = "LABEL")]
+        deny_label: Vec<String>,
     },
     /// Serve the `run_wasm` and `inspect_wasm` tools over MCP (stdio).
     Mcp {
@@ -131,6 +135,10 @@ enum Command {
         /// then carries a signed receipt.
         #[arg(long, value_name = "FILE")]
         key: Option<PathBuf>,
+        /// Run calls that carry this taint label without writes or network
+        /// (repeatable), e.g. `--confine-label web:untrusted`.
+        #[arg(long, value_name = "LABEL")]
+        confine_label: Vec<String>,
     },
 }
 
@@ -229,12 +237,24 @@ fn main() -> ExitCode {
             receipt,
             public_key,
             module,
-        } => verify(&receipt, public_key.as_deref(), module.as_deref()),
+            deny_label,
+        } => verify(
+            &receipt,
+            public_key.as_deref(),
+            module.as_deref(),
+            &deny_label,
+        ),
         Command::Mcp {
             policy,
             compile_timeout_ms,
             key,
-        } => serve_mcp(policy.as_deref(), compile_timeout_ms, key.as_deref()),
+            confine_label,
+        } => serve_mcp(
+            policy.as_deref(),
+            compile_timeout_ms,
+            key.as_deref(),
+            confine_label,
+        ),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -516,7 +536,12 @@ fn keygen(out: &Path) -> Result<u8, String> {
     Ok(0)
 }
 
-fn verify(path: &Path, public_key: Option<&str>, module: Option<&Path>) -> Result<u8, String> {
+fn verify(
+    path: &Path,
+    public_key: Option<&str>,
+    module: Option<&Path>,
+    deny: &[String],
+) -> Result<u8, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let receipt = Receipt::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let checked = match public_key {
@@ -534,6 +559,10 @@ fn verify(path: &Path, public_key: Option<&str>, module: Option<&Path>) -> Resul
         return Ok(1);
     }
     let p = &receipt.payload;
+    if let Some(l) = p.labels.iter().find(|l| deny.contains(l)) {
+        println!("invalid: the output carries the denied label {l}");
+        return Ok(1);
+    }
     let ended = match p.exit_code {
         Some(c) => format!("exited {c}"),
         None => format!("{}: {}", p.outcome, p.detail),
@@ -544,6 +573,9 @@ fn verify(path: &Path, public_key: Option<&str>, module: Option<&Path>) -> Resul
         p.peak_memory_bytes.div_ceil(1024),
         p.module_sha256
     );
+    if !p.labels.is_empty() {
+        println!("labels: {}", p.labels.join(", "));
+    }
     if public_key.is_none() {
         println!(
             "signed by {} (pass --public-key to require a trusted key)",
@@ -724,6 +756,7 @@ fn serve_mcp(
     policy: Option<&Path>,
     compile_timeout_ms: u64,
     key: Option<&Path>,
+    confine: Vec<String>,
 ) -> Result<u8, String> {
     let ceiling = match policy {
         Some(p) => load_policy(Some(p))?,
@@ -748,6 +781,7 @@ fn serve_mcp(
         exe,
         Duration::from_millis(compile_timeout_ms),
         signer,
+        confine,
     );
     server.serve().map_err(|e| format!("mcp: {e}"))?;
     Ok(0)

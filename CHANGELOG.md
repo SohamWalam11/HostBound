@@ -14,6 +14,14 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   disk exhaustion, each with a reference exploit and an oracle, plus two
   misconfigured controls whose exploit must succeed. The same scenarios
   can be given to an agent through `hostbound mcp`.
+- Taint labels for MCP runs. `run_wasm` takes `labels` for the data a call
+  passes in; `provenance.labels` returns them plus `dir:<path>` and
+  `net:<grant>` for each source the guest could read, and receipts sign
+  them (receipt format 3; unlabeled receipts stay format 2).
+  `hostbound mcp --confine-label L` runs calls labeled `L` with read-only
+  directories and no network; `hostbound verify --deny-label L` rejects
+  receipts whose output carries `L`. In the library:
+  `receipt::run_labels` and `ReceiptSigner::sign_labeled`.
 - `Policy::host_call_fuel`: fuel charged for each host call, and again for
   each `poll_oneoff` subscription, so fuel bounds time spent in host calls
   too. Off by default. Fuel alone let a loop of `path_filestat_get` calls

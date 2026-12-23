@@ -319,6 +319,15 @@ Pass `--policy policy.toml` to set the ceiling.
 - **Provenance.** Results label stdout and stderr as untrusted guest output
   (`structuredContent.provenance`, with the module's SHA-256). This lets an
   agent treat what a guest prints as data, not as instructions.
+- **Taint labels.** A call can pass `labels` for the data it hands the
+  guest, such as `["web:untrusted"]`. The result's `provenance.labels` lists
+  them plus `dir:<path>` and `net:<grant>` for every source the guest could
+  read, since the output may carry any of them. With `--key` the receipt
+  signs these labels, and `hostbound verify --deny-label web:untrusted`
+  rejects a receipt whose output carries one. Start the server with
+  `--confine-label web:untrusted` and calls with that label run with every
+  directory read-only and no network, so injected data cannot write files
+  or send anything out.
 - **Receipts.** Start the server with `hostbound mcp --key mcp.key` (a key
   from `hostbound keygen`). Every `run_wasm` result then carries
   `structuredContent.receipt`, the same signed receipt as
