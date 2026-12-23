@@ -24,6 +24,11 @@ uses semantic versioning as described in `CONTRIBUTING.md`.
   2602.15945) mapped in `THREAT_MODEL.md`, with end-to-end tests through
   `hostbound mcp` for path traversal, writes through a read-only grant,
   dangerous imports, memory exhaustion and obfuscated payloads.
+- Scoreboard overshoot ratios (the first part of ContainBench,
+  `scoreboard/CONTAINBENCH.md`): for every guest and runtime, wall clock
+  over the timeout, RSS above the runtime's baseline over the memory limit,
+  and bytes left over the disk limit; worst and median per runtime in
+  `SCOREBOARD.md`.
 - `hostile::cve_guests` grows from 3 to 24 guests. The new 21 reproduce the
   triggers of published resource-exhaustion, fuel-bypass and confinement
   advisories: the CVE-2026-27204 class and its follow-ups in Wasmtime, and

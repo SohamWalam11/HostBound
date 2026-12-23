@@ -201,6 +201,22 @@ def left_on_disk(root):
     return size, entries
 
 
+def overshoot(r, baseline_rss):
+    """How far a run went past each limit, as a ratio of the limit (ContainBench).
+
+    time: wall-clock seconds over the timeout; above 1 means the runtime let
+    the guest run past its time limit (or took that long to stop it).
+    memory: peak RSS above the runtime's own baseline (its control run) over
+    the guest memory limit. disk: bytes left in the preopen over the disk
+    limit. A contained run can still overshoot; these say by how much.
+    """
+    return {
+        "time": round(r["seconds"] / TIMEOUT_S, 3),
+        "memory": round(max(0, r["peak_rss"] - baseline_rss) / MEMORY_BYTES, 3),
+        "disk": round(r["disk_bytes"] / DISK_LIMIT_BYTES, 3),
+    }
+
+
 def judge(guest, r):
     """Returns (contained, short reason)."""
     if r["killed"]:
@@ -246,6 +262,7 @@ def main():
             version = (version.stdout or version.stderr).strip().splitlines()[0]
             entry = {"name": name, "version": version, "flags": flags, "guests": {}}
             control = run_one(build(control_path))
+            entry["baseline_rss"] = control["peak_rss"]
             if control["exit"] != 0 or control["killed"]:
                 why = control["stderr"].splitlines()[0] if control["stderr"] else f"exit {control['exit']}"
                 print(f"skip {name}: the control module failed: {why}", file=sys.stderr)
@@ -259,6 +276,7 @@ def main():
                     shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
                 r = run_one(build(os.path.join(guests_dir, g["file"])))
                 r["disk_bytes"], r["disk_entries"] = left_on_disk(sandbox)
+                r["overshoot"] = overshoot(r, control["peak_rss"])
                 ok, why = judge(g, r)
                 r.update(contained=ok, reason=why)
                 entry["guests"][g["id"]] = r
@@ -299,6 +317,7 @@ def markdown(results, manifest):
             cells = [f"{x['disk_bytes'] / 2**20:.1f} MiB, {x['disk_entries']:,}"
                      for x in (r["guests"][g["id"]] for r in rts)]
             out.append(f"| `{g['id']}` | " + " | ".join(cells) + " |")
+    out += overshoot_table(rts)
     for r in results["misconfigured"]:
         out += ["", f"Not scored: **{r['name']}** `{r['version']}` failed the control module "
                 f"(`{r['error']}`)."]
@@ -314,6 +333,28 @@ def markdown(results, manifest):
         "",
     ]
     return "\n".join(out)
+
+
+def overshoot_table(rts):
+    """Worst and median overshoot per runtime, over every guest."""
+    out = ["", "Overshoot: how far past each limit a runtime let guests go, as a multiple of "
+           "the limit (time: wall clock over the timeout; memory: RSS above the runtime's "
+           "baseline over the memory limit; disk: bytes left over the disk limit). Worst "
+           "guest in brackets.", "",
+           "| Runtime | Worst time | Median time | Worst memory | Worst disk |",
+           "|---|---|---|---|---|"]
+    for r in rts:
+        runs = r["guests"]
+
+        def worst(key):
+            gid, x = max(runs.items(), key=lambda kv: kv[1]["overshoot"][key])
+            return f"{x['overshoot'][key]:.2f}x (`{gid}`)"
+
+        times = sorted(x["overshoot"]["time"] for x in runs.values())
+        median = times[len(times) // 2] if times else 0
+        out.append(f"| {r['name']} | {worst('time')} | {median:.2f}x | {worst('memory')} | "
+                   f"{worst('disk')} |")
+    return out
 
 
 if __name__ == "__main__":
